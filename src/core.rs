@@ -30,6 +30,8 @@ use crate::{
 //----------------------------------------------------------------------------
 
 // MOD behavior
+/// Hold the experimental synthetic W for 3 game ticks.
+const PRETURN_W_FRAMES: u16 = 3;
 /// Block frames to inject when starting a combo-fired combat art.
 /// Extra settle frames after swapping combat-art slot before mod injects B+A.
 /// After tool lock expires, wait ~1.4s before returning to bare-`t` default.
@@ -57,6 +59,13 @@ pub struct Mod {
     flow: Flow,
     combat_art: CombatArtState,
     disable_block: bool,
+    /// Synthetic W owned by the pre-turn experiment. While `remaining` is
+    /// nonzero, combo direction detection ignores this W.
+    pretend_w_down: bool,
+    pretend_w_remaining: u16,
+    pretend_w_release_after_frame: bool,
+    pretend_w_mask_after: u8,
+    pretend_tool_use_latched: bool,
     action_frame: ActionFrame,
     direction: DirectionBuffer,
     /// Crouch is a pulse action on some binds; learn the physical key so the
@@ -107,6 +116,11 @@ impl Mod {
             prev_crouch_action: false,
             prosthetic: ProstheticState::new(),
             disable_block: false,
+            pretend_w_down: false,
+            pretend_w_remaining: 0,
+            pretend_w_release_after_frame: false,
+            pretend_w_mask_after: 0,
+            pretend_tool_use_latched: false,
         };
         Ok(modification)
     }
@@ -171,6 +185,9 @@ impl Mod {
         self.prosthetic.return_default_left = 0;
         self.prosthetic.tool_lock_left = 0;
         self.prosthetic.tools_inited = false;
+        self.pretend_tool_use_latched = false;
+        self.pretend_w_release_after_frame = false;
+        self.pretend_w_mask_after = 0;
     }
     fn instant_art_candidate(&self, frame: ActionFrame) -> Option<(ArtCombo, UID)> {
         const DIRECTIONS: [ArtToken; 4] = [ArtToken::Up, ArtToken::Right, ArtToken::Down, ArtToken::Left];
@@ -241,6 +258,81 @@ impl Mod {
         None
     }
 
+    /// Release a synthetic W that was injected on the previous game tick.
+    /// This must happen before `is_key_down(VK_W)` is sampled for the combo
+    /// direction buffer, otherwise a pre-turn W would look like a player input.
+    /// Cancel the synthetic W when gameplay processing is paused (menu/overlay)
+    /// so a held key cannot leak into the next gameplay frame.
+    pub fn cancel_pretend_w(&mut self) {
+        self.release_pretend_w();
+    }
+
+    fn press_pretend_w(&mut self) {
+        if self.pretend_w_down {
+            return;
+        }
+        unsafe {
+            keybd_event(VK_W.0 as u8, 0x11, KEYBD_EVENT_FLAGS(0), 0);
+        }
+        self.pretend_w_down = true;
+        self.pretend_w_release_after_frame = false;
+        self.pretend_w_mask_after = 0;
+        log::warn!("PRETURN W down");
+    }
+
+    fn release_pretend_w(&mut self) {
+        if self.pretend_w_down {
+            unsafe {
+                keybd_event(VK_W.0 as u8, 0x11, KEYEVENTF_KEYUP, 0);
+            }
+            self.pretend_w_down = false;
+            self.pretend_w_mask_after = 2;
+            log::debug!("PRETURN W up");
+        }
+        self.pretend_w_remaining = 0;
+        self.pretend_w_release_after_frame = false;
+    }
+
+    /// Called after the game's original process_input. Releases W only after
+    /// the third original tick has consumed it.
+    pub fn after_process_input(&mut self) {
+        if self.pretend_w_release_after_frame {
+            self.release_pretend_w();
+        }
+    }
+
+    /// Advance the single W pulse. Returns true while the synthetic W must be
+    /// hidden from combo direction detection, including a short post-release guard.
+    fn step_pretend_w(&mut self) -> bool {
+        if !self.pretend_w_down {
+            if self.pretend_w_mask_after > 0 {
+                self.pretend_w_mask_after -= 1;
+                return true;
+            }
+            return false;
+        }
+        if self.pretend_w_remaining > 1 {
+            self.pretend_w_remaining -= 1;
+            if self.pretend_w_remaining == 1 {
+                self.pretend_w_release_after_frame = true;
+            }
+        } else {
+            self.pretend_w_release_after_frame = true;
+        }
+        true
+    }
+
+    /// Start a 3-frame W pulse, but only when the player is not already giving
+    /// a movement direction. The action bits are untouched.
+    fn inject_pretend_w(&mut self, w_down: bool, stick_active: bool, reason: &str) {
+        if self.pretend_w_down || w_down || stick_active {
+            return;
+        }
+        self.press_pretend_w();
+        self.pretend_w_remaining = PRETURN_W_FRAMES;
+        log::warn!("PRETURN start reason={reason} frames={}", PRETURN_W_FRAMES);
+    }
+
     pub fn process_input(&mut self, input_handler: &mut game::InputHandler) {
         if bindings::take_reload_request() {
             match bindings::load_effective_config(&self.cfg_path) {
@@ -262,8 +354,13 @@ impl Mod {
         self.emblem.tick();
         self.flow.tick();
 
+        /***** pre-turn experiment: 3-frame W pulse *****/
+        let injected_w_active = self.step_pretend_w();
+
         /***** keystates *****/
-        let w_down = is_key_down(VK_W);
+        // Never let the synthetic W above feed the combat-art direction buffer.
+        // This mask lasts whenever the synthetic W is actually held.
+        let w_down = is_key_down(VK_W) && !injected_w_active;
         let a_down = is_key_down(VK_A);
         let s_down = is_key_down(VK_S);
         let d_down = is_key_down(VK_D);
@@ -306,6 +403,18 @@ impl Mod {
         let attacked_just_now = self.action_frame.pressed(ArtToken::Attack);
         let blocked_just_now = self.action_frame.pressed(ArtToken::Block);
         let used_tool_just_now = self.action_frame.use_prosthetic_pressed();
+
+        // One-shot pre-turn request, coalesced across all action paths below.
+        let mut preturn_reason: Option<&'static str> = None;
+        if attacked_just_now {
+            preturn_reason = Some("attack_press");
+        }
+        if blocked_just_now {
+            preturn_reason.get_or_insert("block_press");
+        }
+        if used_tool_just_now {
+            preturn_reason.get_or_insert("tool_press");
+        }
 
         /***** prosthetic: normal token + tail, or bare t → equip + hold-inject USE *****/
         if !self.prosthetic.tools_inited {
@@ -556,6 +665,7 @@ impl Mod {
             action::strip_input(input_handler, VANILLA_ART_INPUT);
         }
         if instant_art_fired {
+            preturn_reason.get_or_insert("instant_art");
             action::or_input(input_handler, VANILLA_ART_INPUT);
         }
 
@@ -602,6 +712,9 @@ impl Mod {
                         // see an early attack edge, then inject B+A directly.
                         self.combat_art.art_input_pause_left -= 1;
                     } else {
+                        if !self.combat_art.art_attack_latched {
+                            preturn_reason.get_or_insert("art_b+a");
+                        }
                         action::or_input(input_handler, VANILLA_ART_INPUT);
                         self.combat_art.art_attack_latched = true;
                     }
@@ -621,10 +734,17 @@ impl Mod {
             input_handler.action &= !USE_PROSTHETIC;
             self.prosthetic.prosthetic_delay -= 1;
         } else if self.prosthetic.hold_tool_tail.is_some() || self.prosthetic.tool_min_use > 0 {
+            if !self.pretend_tool_use_latched {
+                preturn_reason.get_or_insert("tool_use");
+                self.pretend_tool_use_latched = true;
+            }
             input_handler.action |= USE_PROSTHETIC;
             if self.prosthetic.tool_min_use > 0 {
                 self.prosthetic.tool_min_use -= 1;
             }
+        }
+        if self.prosthetic.hold_tool_tail.is_none() && self.prosthetic.tool_min_use == 0 {
+            self.pretend_tool_use_latched = false;
         }
         match self.prosthetic.hold_tool_tail {
             Some(ToolTail::Block) => input_handler.action &= !BLOCK,
@@ -639,6 +759,14 @@ impl Mod {
             Some(ToolTail::Sprint) => action::strip_input(input_handler, SPRINT),
             Some(ToolTail::Crouch) => action::strip_input(input_handler, CROUCH),
             _ => {}
+        }
+
+        // Do this last: the game's own process_input call happens after this
+        // function returns, while our combo direction pass above already used
+        // the real (uninjected) W state.
+        let stick_active = stick.is_some_and(|(x, y)| x.abs() > 0.15 || y.abs() > 0.15);
+        if let Some(reason) = preturn_reason {
+            self.inject_pretend_w(w_down, stick_active, reason);
         }
     }
 }

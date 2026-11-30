@@ -479,14 +479,32 @@ fn process_input(input_handler: *mut game::InputHandler, arg: usize) -> usize {
                 modification.process_input(input_handler);
             }
         }
+    } else if let Some(state) = STATE.get() {
+        // Never leave the experimental synthetic W held while menus/overlays
+        // stop gameplay ticks.
+        if let Some(_guard) = InputAccessGuard::acquire() {
+            let modification = unsafe { &mut *state.modification.get() };
+            modification.cancel_pretend_w();
+        }
     }
 
-    if let Some(process_input_orig) = PROCESS_INPUT_ORIG.get() {
+    let result = if let Some(process_input_orig) = PROCESS_INPUT_ORIG.get() {
         process_input_orig(input_handler, arg)
     } else {
         // Hook not fully ready: fall back to the raw game function.
         let process_input_orig: fn(*mut game::InputHandler, usize) -> usize =
             unsafe { mem::transmute(game::PROCESS_INPUT) };
         process_input_orig(input_handler, arg)
+    };
+
+    // The synthetic W must stay held through the original call on its last
+    // frame, then be released before the next input sample.
+    if let Some(state) = STATE.get() {
+        if let Some(_guard) = InputAccessGuard::acquire() {
+            let modification = unsafe { &mut *state.modification.get() };
+            modification.after_process_input();
+        }
     }
+
+    result
 }
