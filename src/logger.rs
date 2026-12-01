@@ -8,8 +8,16 @@ use std::{
 use chrono::Local;
 use log::{self, Level, LevelFilter};
 
-// Temporary: Info so art-fire diagnostics show in release builds.
-const LEVEL: LevelFilter = LevelFilter::Info;
+// Default Info for shipped builds; drop a `combo_debug.enable` file next to the
+// DLL to get the full debug-level combo diagnostics.
+fn level_filter(dir: &Path) -> LevelFilter {
+    if dir.join("combo_debug.enable").is_file() {
+        LevelFilter::Debug
+    } else {
+        LevelFilter::Info
+    }
+}
+
 /// Keep the active log bounded and keep at most one previous log.
 /// Total disk use for battle_instinct.log* is therefore ~2x this value.
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -106,6 +114,7 @@ impl Write for RotatingFile {
 
 pub fn init(path: &Path) {
     let _: anyhow::Result<()> = (|| {
+        let level = level_filter(path);
         let path = path.join("battle_instinct.log");
         let writer: Box<dyn Write + Send> = Box::new(RotatingFile::open(&path)?);
         fern::Dispatch::new()
@@ -117,10 +126,11 @@ pub fn init(path: &Path) {
                     args
                 ))
             })
-            .level(LEVEL)
+            .level(level)
             .chain(writer)
             .apply()?;
         std::panic::set_hook(Box::new(|info| log::error!("{info}")));
+        log::warn!("logger: level={level:?}");
         Ok(())
     })();
 }
