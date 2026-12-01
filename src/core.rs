@@ -5,7 +5,7 @@ use crate::{
     action::{self, ATTACK, BLOCK, CROUCH, GRAPPLE, INTERACT, JUMP, SPRINT, USE_PROSTHETIC, VANILLA_ART_INPUT},
     bindings,
     config::{Config, ToolTail},
-    device::{Gamepad, KeyHoldTracker, is_key_down},
+    device::{Gamepad, KeyHoldTracker, install_physical_w_tracker, is_key_down, is_physical_w_down, physical_w_ready},
     features::{
         combat_art::{
             ART_INPUT_PAUSE_DURATION, ATTACK_SUPRESSION_DURATION, BLOCK_INJECTION_DURATION, CombatArt, CombatArtState,
@@ -65,7 +65,6 @@ pub struct Mod {
     pretend_w_remaining: u16,
     pretend_w_release_after_frame: bool,
     pretend_w_mask_after: u8,
-    pretend_tool_use_latched: bool,
     action_frame: ActionFrame,
     direction: DirectionBuffer,
     /// Crouch is a pulse action on some binds; learn the physical key so the
@@ -94,6 +93,7 @@ impl Mod {
         let flow = Flow::from_text(&cfg_text);
         paper_guard::init_from_text(&cfg_text);
         let combat_art = CombatArtState::new(config.rl_window());
+        install_physical_w_tracker();
         let modification = Mod {
             cfg_path: cfg_path.clone(),
             config,
@@ -120,7 +120,6 @@ impl Mod {
             pretend_w_remaining: 0,
             pretend_w_release_after_frame: false,
             pretend_w_mask_after: 0,
-            pretend_tool_use_latched: false,
         };
         Ok(modification)
     }
@@ -185,7 +184,6 @@ impl Mod {
         self.prosthetic.return_default_left = 0;
         self.prosthetic.tool_lock_left = 0;
         self.prosthetic.tools_inited = false;
-        self.pretend_tool_use_latched = false;
         self.pretend_w_release_after_frame = false;
         self.pretend_w_mask_after = 0;
     }
@@ -358,9 +356,15 @@ impl Mod {
         let injected_w_active = self.step_pretend_w();
 
         /***** keystates *****/
-        // Never let the synthetic W above feed the combat-art direction buffer.
-        // This mask lasts whenever the synthetic W is actually held.
-        let w_down = is_key_down(VK_W) && !injected_w_active;
+        // The combo direction buffer must use physical W only. The low-level
+        // hook excludes LLKHF_INJECTED events, so the synthetic pre-turn W can
+        // never be mistaken for a player direction input.
+        let w_down = if physical_w_ready() {
+            is_physical_w_down()
+        } else {
+            // Fallback while the hook thread is starting up.
+            is_key_down(VK_W) && !injected_w_active
+        };
         let a_down = is_key_down(VK_A);
         let s_down = is_key_down(VK_S);
         let d_down = is_key_down(VK_D);
@@ -404,16 +408,11 @@ impl Mod {
         let blocked_just_now = self.action_frame.pressed(ArtToken::Block);
         let used_tool_just_now = self.action_frame.use_prosthetic_pressed();
 
-        // One-shot pre-turn request, coalesced across all action paths below.
+        // Only guard presses start the experimental pre-turn. Attack, arts,
+        // prosthetic and instant-art paths are deliberately left untouched.
         let mut preturn_reason: Option<&'static str> = None;
-        if attacked_just_now {
-            preturn_reason = Some("attack_press");
-        }
         if blocked_just_now {
-            preturn_reason.get_or_insert("block_press");
-        }
-        if used_tool_just_now {
-            preturn_reason.get_or_insert("tool_press");
+            preturn_reason = Some("block_press");
         }
 
         /***** prosthetic: normal token + tail, or bare t → equip + hold-inject USE *****/
@@ -665,7 +664,6 @@ impl Mod {
             action::strip_input(input_handler, VANILLA_ART_INPUT);
         }
         if instant_art_fired {
-            preturn_reason.get_or_insert("instant_art");
             action::or_input(input_handler, VANILLA_ART_INPUT);
         }
 
@@ -712,9 +710,6 @@ impl Mod {
                         // see an early attack edge, then inject B+A directly.
                         self.combat_art.art_input_pause_left -= 1;
                     } else {
-                        if !self.combat_art.art_attack_latched {
-                            preturn_reason.get_or_insert("art_b+a");
-                        }
                         action::or_input(input_handler, VANILLA_ART_INPUT);
                         self.combat_art.art_attack_latched = true;
                     }
@@ -734,17 +729,10 @@ impl Mod {
             input_handler.action &= !USE_PROSTHETIC;
             self.prosthetic.prosthetic_delay -= 1;
         } else if self.prosthetic.hold_tool_tail.is_some() || self.prosthetic.tool_min_use > 0 {
-            if !self.pretend_tool_use_latched {
-                preturn_reason.get_or_insert("tool_use");
-                self.pretend_tool_use_latched = true;
-            }
             input_handler.action |= USE_PROSTHETIC;
             if self.prosthetic.tool_min_use > 0 {
                 self.prosthetic.tool_min_use -= 1;
             }
-        }
-        if self.prosthetic.hold_tool_tail.is_none() && self.prosthetic.tool_min_use == 0 {
-            self.pretend_tool_use_latched = false;
         }
         match self.prosthetic.hold_tool_tail {
             Some(ToolTail::Block) => input_handler.action &= !BLOCK,

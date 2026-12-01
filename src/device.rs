@@ -1,10 +1,23 @@
 use std::{
     error, fmt,
+    sync::{
+        Once,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use gilrs::{Axis, EventType, Gilrs};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VIRTUAL_KEY};
+use windows::Win32::{
+    Foundation::{LPARAM, LRESULT, WPARAM},
+    UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_W},
+        WindowsAndMessaging::{
+            CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+            SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        },
+    },
+};
 
 pub fn is_key_down(keycode: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(keycode.0.into()) as u16 & 0x8000 != 0 }
@@ -12,6 +25,63 @@ pub fn is_key_down(keycode: VIRTUAL_KEY) -> bool {
 
 fn is_key_async_down(keycode: u16) -> bool {
     unsafe { GetAsyncKeyState(keycode as i32) as u16 & 0x8000 != 0 }
+}
+
+static PHYSICAL_W_DOWN: AtomicBool = AtomicBool::new(false);
+static PHYSICAL_W_READY: AtomicBool = AtomicBool::new(false);
+static INSTALL_W_TRACKER: Once = Once::new();
+
+/// True when the low-level keyboard hook has been installed. Until then the
+/// caller should fall back to `GetKeyState`.
+pub fn physical_w_ready() -> bool {
+    PHYSICAL_W_READY.load(Ordering::Acquire)
+}
+
+/// Physical W state, excluding synthetic `keybd_event` input. The combo
+/// direction buffer must use this so a pre-turn injection is never mistaken
+/// for a player direction input.
+pub fn is_physical_w_down() -> bool {
+    PHYSICAL_W_DOWN.load(Ordering::Acquire)
+}
+
+unsafe extern "system" fn physical_key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if kb.vkCode == VK_W.0 as u32 && (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
+            match wparam.0 as u32 {
+                WM_KEYDOWN | WM_SYSKEYDOWN => PHYSICAL_W_DOWN.store(true, Ordering::Release),
+                WM_KEYUP | WM_SYSKEYUP => PHYSICAL_W_DOWN.store(false, Ordering::Release),
+                _ => {}
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Install a low-level keyboard hook on a dedicated message-loop thread. It
+/// only observes physical W; synthetic events carry LLKHF_INJECTED and are
+/// ignored by the tracker.
+pub fn install_physical_w_tracker() {
+    INSTALL_W_TRACKER.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("physical-w-tracker".into())
+            .spawn(|| unsafe {
+                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(physical_key_hook), None, 0) {
+                    Ok(_hook) => {
+                        PHYSICAL_W_READY.store(true, Ordering::Release);
+                        let mut msg = MSG::default();
+                        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            let _ = DispatchMessageW(&msg);
+                        }
+                    }
+                    Err(error) => log::warn!("physical W tracker hook failed: {error:?}"),
+                }
+            });
+        if let Err(error) = spawned {
+            log::warn!("physical W tracker thread failed: {error:?}");
+        }
+    });
 }
 
 /// Some game action bits are short press pulses rather than held states.
