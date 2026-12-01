@@ -131,6 +131,12 @@ pub struct Editor {
     pub schemes: Vec<SchemeDraft>,
     pub selected_index: usize,
     original: Vec<SchemeDraft>,
+    /// Text shown in the prosthetic multi-hit lock field, in seconds.
+    tool_lock_text: String,
+    tool_lock_original_text: String,
+    tool_lock_override: bool,
+    pub tool_lock_active: bool,
+    tool_lock_replace_on_type: bool,
     pub modal: Option<Modal>,
     pub snapshot: BindingSnapshot,
 }
@@ -155,6 +161,12 @@ impl Editor {
             schemes.push(SchemeDraft::blank(BindingMode::Two));
         }
         let original = schemes.clone();
+        let tool_lock_text = if category == BindingCategory::Prosthetic {
+            format_tool_lock_ms(snapshot.tool_lock_ms_for(uid))
+        } else {
+            String::new()
+        };
+        let tool_lock_override = category == BindingCategory::Prosthetic && snapshot.has_tool_lock_override(uid);
         Some(Editor {
             uid,
             name,
@@ -165,13 +177,108 @@ impl Editor {
             schemes,
             selected_index: 0,
             original,
+            tool_lock_original_text: tool_lock_text.clone(),
+            tool_lock_text,
+            tool_lock_override,
+            tool_lock_active: false,
+            tool_lock_replace_on_type: false,
             modal: None,
             snapshot,
         })
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.schemes != self.original
+        self.schemes != self.original || self.tool_lock_text != self.tool_lock_original_text
+    }
+
+    pub fn has_tool_lock_setting(&self) -> bool {
+        self.category == BindingCategory::Prosthetic
+    }
+
+    pub fn tool_lock_text(&self) -> &str {
+        &self.tool_lock_text
+    }
+
+    pub fn tool_lock_is_active(&self) -> bool {
+        self.tool_lock_active
+    }
+
+    pub fn activate_tool_lock(&mut self) {
+        if self.has_tool_lock_setting() {
+            self.tool_lock_active = true;
+            self.tool_lock_replace_on_type = true;
+        }
+    }
+
+    pub fn deactivate_tool_lock(&mut self) {
+        self.tool_lock_active = false;
+        self.tool_lock_replace_on_type = false;
+    }
+
+    pub fn push_tool_lock_char(&mut self, value: char) {
+        if !self.tool_lock_active || !self.has_tool_lock_setting() {
+            return;
+        }
+        if !value.is_ascii_digit() && value != '.' {
+            return;
+        }
+        if self.tool_lock_replace_on_type {
+            self.tool_lock_text.clear();
+            self.tool_lock_replace_on_type = false;
+        }
+        if value == '.' && self.tool_lock_text.contains('.') {
+            return;
+        }
+        if self.tool_lock_text.len() >= 6 {
+            return;
+        }
+        self.tool_lock_text.push(value);
+    }
+
+    pub fn backspace_tool_lock(&mut self) {
+        if !self.tool_lock_active || !self.has_tool_lock_setting() {
+            return;
+        }
+        if self.tool_lock_replace_on_type {
+            self.tool_lock_text.clear();
+            self.tool_lock_replace_on_type = false;
+        } else {
+            self.tool_lock_text.pop();
+        }
+    }
+
+    fn tool_lock_parse_ms(&self) -> Result<u32, String> {
+        let value = self.tool_lock_text.trim().trim_end_matches('s').trim();
+        let secs = value.parse::<f32>().map_err(|_| {
+            i18n::pick(
+                "多段忍具触发时限格式无效，请输入 0–300 之间的秒数",
+                "Invalid prosthetic multi-hit lock; enter seconds from 0 to 300.",
+            )
+            .to_string()
+        })?;
+        if !secs.is_finite() || !(0.0..=300.0).contains(&secs) {
+            return Err(i18n::pick(
+                "多段忍具触发时限格式无效，请输入 0–300 之间的秒数",
+                "Invalid prosthetic multi-hit lock; enter seconds from 0 to 300.",
+            )
+            .to_string());
+        }
+        Ok((secs * 1000.0).round() as u32)
+    }
+
+    /// Returns `Some(ms)` only when this UID should receive a JSON override.
+    /// Leaving the field untouched preserves CFG inheritance.
+    pub fn tool_lock_save_value(&self) -> Result<Option<u32>, String> {
+        if !self.has_tool_lock_setting() {
+            return Ok(None);
+        }
+        let ms = self.tool_lock_parse_ms()?;
+        let original_ms = parse_tool_lock_ms_text(&self.tool_lock_original_text).unwrap_or(ms);
+        if ms != original_ms || self.tool_lock_override {
+            Ok(Some(ms))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn selected_scheme(&self) -> &SchemeDraft {
@@ -576,6 +683,8 @@ pub struct Layout {
     pub add_scheme: Rect,
     pub delete_scheme: Rect,
     pub slots: Vec<Rect>,
+    pub tool_lock_label: Option<Rect>,
+    pub tool_lock_input: Option<Rect>,
     pub grid: Vec<GridItem>,
     pub save: Rect,
     pub reset: Rect,
@@ -672,7 +781,17 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
         actions_top + 32,
     );
 
-    let slots_top = actions_top + 42;
+    let lock_top = actions_top + 42;
+    let (tool_lock_label, tool_lock_input, slots_top) = if editor.has_tool_lock_setting() {
+        let input_w = 150;
+        (
+            Some(Rect::new(content_l, lock_top, content_r - input_w - 10, lock_top + 34)),
+            Some(Rect::new(content_r - input_w, lock_top, content_r, lock_top + 34)),
+            lock_top + 42,
+        )
+    } else {
+        (None, None, lock_top)
+    };
     let slots_h = 82;
     let slot_gap = 10;
     let n = editor.slots().len() as i32;
@@ -685,8 +804,7 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
             slots_top + slots_h,
         ));
     } else {
-        // First → second → third are laid out left-to-right, so the third-key
-        // slot/window naturally sits to the right of the two-key pair.
+        // First -> second -> third are laid out left-to-right.
         let width = (content_r - content_l - slot_gap * (n - 1)) / n;
         for index in 0..n {
             let l = content_l + index * (width + slot_gap);
@@ -768,6 +886,8 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
         add_scheme,
         delete_scheme,
         slots,
+        tool_lock_label,
+        tool_lock_input,
         grid,
         save,
         reset,
@@ -776,6 +896,26 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
         modal_panel,
         modal_buttons,
     }
+}
+
+fn format_tool_lock_ms(ms: u32) -> String {
+    let mut text = format!("{:.3}", ms as f32 / 1000.0);
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
+fn parse_tool_lock_ms_text(text: &str) -> Option<u32> {
+    let value = text.trim().trim_end_matches('s').trim();
+    let secs = value.parse::<f32>().ok()?;
+    if !secs.is_finite() || !(0.0..=300.0).contains(&secs) {
+        return None;
+    }
+    Some((secs * 1000.0).round() as u32)
 }
 
 #[cfg(test)]
@@ -797,6 +937,8 @@ mod tests {
                 })
                 .collect(),
             names,
+            tool_lock_ms: Default::default(),
+            tool_lock_override_ms: Default::default(),
         }
     }
 
@@ -1004,6 +1146,37 @@ mod tests {
         e.add_scheme();
         assert_eq!(e.mode(), BindingMode::Three);
         assert_eq!(e.slots(), &[None, None, None]);
+    }
+
+    #[test]
+    fn prosthetic_editor_exposes_and_parses_multi_hit_lock() {
+        let mut e = editor(70500, vec![KeyToken::Interact, KeyToken::ProstheticUse]);
+        assert!(e.has_tool_lock_setting());
+        let l = layout(&e, 800, 760);
+        assert!(l.tool_lock_input.is_some());
+        assert!(l.tool_lock_input.unwrap().b <= l.slots[0].t);
+
+        e.activate_tool_lock();
+        for ch in "0.85".chars() {
+            e.push_tool_lock_char(ch);
+        }
+        assert_eq!(e.tool_lock_text(), "0.85");
+        assert_eq!(e.tool_lock_save_value().unwrap(), Some(850));
+
+        let art = editor(7100, vec![KeyToken::Interact, KeyToken::Attack]);
+        assert!(!art.has_tool_lock_setting());
+        assert!(art.tool_lock_save_value().unwrap().is_none());
+        assert!(layout(&art, 800, 760).tool_lock_input.is_none());
+    }
+
+    #[test]
+    fn prosthetic_editor_rejects_invalid_multi_hit_lock() {
+        let mut e = editor(70500, vec![KeyToken::Interact, KeyToken::ProstheticUse]);
+        e.activate_tool_lock();
+        for ch in "301".chars() {
+            e.push_tool_lock_char(ch);
+        }
+        assert!(e.tool_lock_save_value().is_err());
     }
 
     #[test]

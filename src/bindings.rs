@@ -244,6 +244,8 @@ pub struct BindingEntry {
 pub struct UiBindings {
     /// Every UID may have one or more complete trigger schemes.
     pub entries: HashMap<u32, Vec<Vec<KeyToken>>>,
+    /// Optional per-UID override for the prosthetic multi-hit lock, in ms.
+    pub tool_lock_ms: HashMap<u32, u32>,
     pub disabled: HashSet<u32>,
 }
 
@@ -280,6 +282,9 @@ impl UiBindings {
                 let schemes = out.entries.entry(uid).or_default();
                 if !schemes.contains(&keys) {
                     schemes.push(keys);
+                }
+                if let Some(ms) = parse_tool_lock_ms_field(obj) {
+                    out.tool_lock_ms.insert(uid, ms);
                 }
             }
             rest = &after[end + 1..];
@@ -318,7 +323,12 @@ impl UiBindings {
                     object.push_str(key.json_name());
                     object.push('"');
                 }
-                object.push_str("]}");
+                object.push(']');
+                if let Some(ms) = self.tool_lock_ms.get(&uid) {
+                    object.push_str(",\"tool_lock_ms\":");
+                    object.push_str(&ms.to_string());
+                }
+                object.push('}');
                 objects.push(object);
             }
         }
@@ -355,6 +365,18 @@ impl UiBindings {
         fs::rename(&tmp, &path).with_context(|| format!("commit keybind JSON {}", path.display()))?;
         Ok(())
     }
+}
+
+fn parse_tool_lock_ms_field(obj: &str) -> Option<u32> {
+    let pos = obj.find("\"tool_lock_ms\"")?;
+    let after = &obj[pos + "\"tool_lock_ms\"".len()..];
+    let colon = after.find(':')?;
+    let digits: String = after[colon + 1..]
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }
 
 fn parse_uid_field(obj: &str) -> Option<u32> {
@@ -433,6 +455,10 @@ pub struct BindingSnapshot {
     /// appear multiple times, in the order it should be shown in the editor.
     pub entries: Vec<BindingEntry>,
     pub names: HashMap<u32, String>,
+    /// Effective per-UID multi-hit lock in milliseconds, after CFG + JSON merge.
+    pub tool_lock_ms: HashMap<u32, u32>,
+    /// UIDs whose multi-hit lock is explicitly overridden by the JSON file.
+    pub tool_lock_override_ms: HashSet<u32>,
 }
 
 impl BindingSnapshot {
@@ -538,9 +564,35 @@ impl BindingSnapshot {
         // overrides are both preserved within one UID.
         entries.sort_by_key(|e| e.uid);
 
+        let mut tool_lock_ms = HashMap::new();
+        let mut remember_lock = |uid: u32| {
+            tool_lock_ms
+                .entry(uid)
+                .or_insert_with(|| config.tool_lock_ms(Some(uid)));
+        };
+        for uid in config.tools.values().chain(config.tools3.values()) {
+            remember_lock(*uid);
+        }
+        if let Some(uid) = config.tool_on_t {
+            remember_lock(uid);
+        }
+        if let Some(uid) = config.tool_on_q {
+            remember_lock(uid);
+        }
+        for uid in ui.entries.keys() {
+            remember_lock(*uid);
+        }
+        let mut tool_lock_override_ms = HashSet::new();
+        for (uid, ms) in &ui.tool_lock_ms {
+            tool_lock_ms.insert(*uid, *ms);
+            tool_lock_override_ms.insert(*uid);
+        }
+
         BindingSnapshot {
             entries,
             names: parse_names(cfg_path),
+            tool_lock_ms,
+            tool_lock_override_ms,
         }
     }
 
@@ -555,6 +607,17 @@ impl BindingSnapshot {
 
     pub fn name(&self, uid: u32) -> Option<&str> {
         self.names.get(&uid).map(String::as_str)
+    }
+
+    pub fn tool_lock_ms_for(&self, uid: u32) -> u32 {
+        self.tool_lock_ms
+            .get(&uid)
+            .copied()
+            .unwrap_or((crate::config::DEFAULT_TOOL_MULTI_LOCK_SECS * 1000.0) as u32)
+    }
+
+    pub fn has_tool_lock_override(&self, uid: u32) -> bool {
+        self.tool_lock_override_ms.contains(&uid)
     }
 
     pub fn validate_candidate(&self, uid: u32, keys: &[KeyToken]) -> Result<(), BindingValidationError> {
@@ -658,6 +721,10 @@ pub fn apply_to_config(config: &mut Config, ui: &UiBindings) -> Result<()> {
         }
     }
 
+    for (uid, ms) in &ui.tool_lock_ms {
+        config.tool_multi_lock_secs.insert(*uid, *ms as f32 / 1000.0);
+    }
+
     let mut seen = HashMap::<Vec<KeyToken>, u32>::new();
     for (uid, schemes) in &ui.entries {
         if ui.disabled.contains(uid) {
@@ -750,6 +817,7 @@ pub fn save_ui_schemes(
     snapshot: &BindingSnapshot,
     uid: u32,
     schemes: Vec<Vec<KeyToken>>,
+    tool_lock_ms: Option<u32>,
 ) -> Result<()> {
     snapshot
         .validate_scheme_set(uid, &schemes)
@@ -757,6 +825,7 @@ pub fn save_ui_schemes(
     let mut ui = UiBindings::load(cfg_path)?;
     ui.disabled.remove(&uid);
     ui.upsert(uid, schemes);
+    set_tool_lock_override(&mut ui, uid, tool_lock_ms);
     ui.save(cfg_path)
 }
 
@@ -768,6 +837,7 @@ pub fn save_ui_schemes_overwrite(
     snapshot: &BindingSnapshot,
     uid: u32,
     schemes: Vec<Vec<KeyToken>>,
+    tool_lock_ms: Option<u32>,
 ) -> Result<()> {
     let mut seen = HashSet::new();
     for keys in &schemes {
@@ -805,7 +875,19 @@ pub fn save_ui_schemes_overwrite(
 
     ui.disabled.remove(&uid);
     ui.upsert(uid, schemes);
+    set_tool_lock_override(&mut ui, uid, tool_lock_ms);
     ui.save(cfg_path)
+}
+
+fn set_tool_lock_override(ui: &mut UiBindings, uid: u32, tool_lock_ms: Option<u32>) {
+    match tool_lock_ms {
+        Some(ms) => {
+            ui.tool_lock_ms.insert(uid, ms);
+        }
+        None => {
+            ui.tool_lock_ms.remove(&uid);
+        }
+    }
 }
 
 /// Remove every trigger binding for `uid`. The UID stays disabled in the UI
@@ -904,6 +986,8 @@ mod tests {
                 source: BindingSource::Cfg,
             }],
             names: HashMap::new(),
+            tool_lock_ms: HashMap::new(),
+            tool_lock_override_ms: HashSet::new(),
         };
         let error = snap
             .validate_candidate(5200, &[KeyToken::Interact, KeyToken::Attack])
@@ -927,7 +1011,7 @@ mod tests {
             vec![KeyToken::Interact, KeyToken::Attack],
             vec![KeyToken::Block, KeyToken::Attack],
         ];
-        save_ui_schemes(&cfg, &snapshot, 7100, schemes.clone()).unwrap();
+        save_ui_schemes(&cfg, &snapshot, 7100, schemes.clone(), None).unwrap();
 
         let ui = UiBindings::load(&cfg).unwrap();
         assert_eq!(ui.entries[&7100], schemes);
@@ -971,6 +1055,7 @@ mod tests {
             &snapshot,
             5200,
             vec![vec![KeyToken::Interact, KeyToken::Interact]],
+            None,
         )
         .unwrap();
 
@@ -1128,12 +1213,80 @@ mod tests {
     }
 
     #[test]
+    fn parses_tool_lock_ms_from_multiple_binding_objects() {
+        let ui = UiBindings::parse(
+            r#"{
+              "version": 3,
+              "bindings": [
+                {"uid":71200,"keys":["Crouch","ProstheticUse"],"tool_lock_ms":850},
+                {"uid":71300,"keys":["Jump","ProstheticUse"]}
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(ui.tool_lock_ms.get(&71200), Some(&850));
+        assert_eq!(ui.tool_lock_ms.get(&71300), None);
+    }
+
+    #[test]
+    fn tool_lock_override_roundtrips_and_cfg_value_is_inherited() {
+        let dir = temp_dir("tool-lock");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "71200 test ↑q-0.5s\n").unwrap();
+
+        let snapshot = BindingSnapshot::load(&cfg).unwrap();
+        assert_eq!(snapshot.tool_lock_ms_for(71200), 500);
+        assert!(!snapshot.has_tool_lock_override(71200));
+
+        save_ui_schemes(
+            &cfg,
+            &snapshot,
+            71200,
+            vec![vec![KeyToken::Crouch, KeyToken::ProstheticUse]],
+            Some(850),
+        )
+        .unwrap();
+
+        let ui = UiBindings::load(&cfg).unwrap();
+        assert_eq!(ui.tool_lock_ms.get(&71200), Some(&850));
+        let reloaded = BindingSnapshot::load(&cfg).unwrap();
+        assert_eq!(reloaded.tool_lock_ms_for(71200), 850);
+        assert!(reloaded.has_tool_lock_override(71200));
+
+        let mut effective = Config::open(&cfg).unwrap();
+        apply_to_config(&mut effective, &ui).unwrap();
+        assert_eq!(effective.tool_lock_ms(Some(71200)), 850);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tool_lock_without_json_override_falls_back_to_cfg_or_one_second() {
+        let dir = temp_dir("tool-lock-fallback");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "71200 test ↑q-0.5s\n71300 other t\n").unwrap();
+        let config = Config::open(&cfg).unwrap();
+        let ui = UiBindings::default();
+        let snapshot = BindingSnapshot::from_config(&cfg, &config, &ui);
+        assert_eq!(snapshot.tool_lock_ms_for(71200), 500);
+        assert_eq!(snapshot.tool_lock_ms_for(71300), 1000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reset_disables_cfg_and_ui_binding_for_uid() {
         let dir = temp_dir("reset");
         let cfg = dir.join("battle_instinct.cfg");
         std::fs::write(&cfg, "7100 test ee\n5200 test ↑l\n").unwrap();
         let snapshot = BindingSnapshot::load(&cfg).unwrap();
-        save_ui_schemes(&cfg, &snapshot, 7100, vec![vec![KeyToken::Jump, KeyToken::Crouch]]).unwrap();
+        save_ui_schemes(
+            &cfg,
+            &snapshot,
+            7100,
+            vec![vec![KeyToken::Jump, KeyToken::Crouch]],
+            None,
+        )
+        .unwrap();
         reset_ui_binding(&cfg, 7100).unwrap();
 
         let ui = UiBindings::load(&cfg).unwrap();

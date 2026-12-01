@@ -370,19 +370,30 @@ impl Mod {
         let d_down = is_key_down(VK_D);
 
         /***** update combat-art directions (WASD / left stick) *****/
-        let stick = self.gamepad.as_mut().and_then(|gamepad| gamepad.get_left_pos());
+        let (stick, gp_newly_down) = match self.gamepad.as_mut() {
+            Some(gamepad) => (gamepad.get_left_pos(), gamepad.take_new_buttons()),
+            None => (None, 0),
+        };
         let (combo_up, combo_right, combo_down, combo_left) =
             self.direction.update(stick, w_down, d_down, s_down, a_down);
 
-        // Crouch can be emitted as a short action pulse even while the key is
-        // physically held. Track that key separately so the first-key hold
-        // check used by two/three-key combos remains valid.
+        // Crouch can be emitted as a short action pulse even while the input is
+        // physically held. Learn the exact same-frame press edge (keyboard key
+        // or gamepad button) so the first-key hold check used by two/three-key
+        // combos remains valid, mirroring how the keyboard side uses its own
+        // newly-down snapshot.
         let crouch_action = input_handler.action & CROUCH != 0;
         let newly_down = self.crouch_hold.update();
         if crouch_action && !self.prev_crouch_action {
-            self.crouch_hold.learn(newly_down);
+            self.crouch_hold.learn(newly_down, gp_newly_down);
+            if newly_down.iter().all(|bits| *bits == 0) && gp_newly_down != 0 {
+                log::debug!("CROUCH_HOLD learn gamepad buttons={gp_newly_down:#010b}");
+            }
         }
         self.prev_crouch_action = crouch_action;
+        if let Some(gamepad) = self.gamepad.as_ref() {
+            self.crouch_hold.set_gamepad_state(gamepad.buttons_held());
+        }
         let crouch_held = crouch_action || self.crouch_hold.held();
 
         // Single edge-detection pass. Combat art and prosthetic both consume

@@ -17,7 +17,7 @@ use anyhow::{Result, anyhow};
 use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::{
-        Input::KeyboardAndMouse::{VK_ESCAPE, VK_F},
+        Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE, VK_F, VK_RETURN},
         WindowsAndMessaging::GetClientRect,
     },
 };
@@ -121,6 +121,29 @@ fn current_row_is_bind_target() -> bool {
 /// Called from the game's WndProc. Returns true if the message was consumed.
 pub(crate) fn on_key(hwnd: HWND, vk: u32) -> bool {
     if overlay_open() {
+        {
+            let mut state = lock_state();
+            if let Some(editor) = state.editor.as_mut() {
+                if editor.tool_lock_is_active() {
+                    let handled = if vk == VK_BACK.0 as u32 {
+                        editor.backspace_tool_lock();
+                        true
+                    } else if vk == VK_RETURN.0 as u32 {
+                        editor.deactivate_tool_lock();
+                        true
+                    } else if vk == VK_ESCAPE.0 as u32 {
+                        editor.deactivate_tool_lock();
+                        true
+                    } else {
+                        false
+                    };
+                    if handled {
+                        paint_worker::request_repaint();
+                        return true;
+                    }
+                }
+            }
+        }
         if vk == VK_ESCAPE.0 as u32 || vk == VK_F.0 as u32 {
             request_close();
             if overlay_open() {
@@ -138,6 +161,27 @@ pub(crate) fn on_key(hwnd: HWND, vk: u32) -> bool {
         return true;
     }
     false
+}
+
+/// Called from the game's WndProc for WM_CHAR while the editor is open.
+pub(crate) fn on_char(value: char) {
+    if !overlay_open() {
+        return;
+    }
+    let changed = {
+        let mut state = lock_state();
+        let Some(editor) = state.editor.as_mut() else {
+            return;
+        };
+        if !editor.tool_lock_is_active() {
+            return;
+        }
+        editor.push_tool_lock_char(value);
+        true
+    };
+    if changed {
+        paint_worker::request_repaint();
+    }
 }
 
 pub(crate) fn on_mouse_move(hwnd: HWND, client_x: i32, client_y: i32) {
@@ -336,6 +380,16 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
         return ClickAction::None;
     }
 
+    if let Some(input) = l.tool_lock_input {
+        if input.contains(x, y) {
+            editor.activate_tool_lock();
+            return ClickAction::None;
+        }
+    }
+    if editor.tool_lock_is_active() {
+        editor.deactivate_tool_lock();
+    }
+
     for (index, rect) in l.scheme_buttons.iter().copied().enumerate() {
         if rect.contains(x, y) {
             editor.select_scheme(index);
@@ -422,6 +476,11 @@ fn save_editor(state: &mut UiState) {
             return;
         }
 
+        if let Err(message) = editor.tool_lock_save_value() {
+            editor.show_message(&message);
+            return;
+        }
+
         let schemes = editor.all_keys();
         match editor.snapshot.validate_scheme_set(editor.uid, &schemes) {
             Ok(()) => schemes,
@@ -457,14 +516,28 @@ fn save_editor(state: &mut UiState) {
 }
 
 fn save_editor_schemes(state: &mut UiState, schemes: Vec<Vec<KeyToken>>, overwrite: bool) {
+    let tool_lock_ms = {
+        let Some(editor) = state.editor.as_ref() else {
+            return;
+        };
+        match editor.tool_lock_save_value() {
+            Ok(value) => value,
+            Err(message) => {
+                if let Some(editor) = state.editor.as_mut() {
+                    editor.show_message(&message);
+                }
+                return;
+            }
+        }
+    };
     let result = {
         let Some(editor) = state.editor.as_ref() else {
             return;
         };
         if overwrite {
-            bindings::save_ui_schemes_overwrite(&state.cfg_path, &editor.snapshot, editor.uid, schemes)
+            bindings::save_ui_schemes_overwrite(&state.cfg_path, &editor.snapshot, editor.uid, schemes, tool_lock_ms)
         } else {
-            bindings::save_ui_schemes(&state.cfg_path, &editor.snapshot, editor.uid, schemes)
+            bindings::save_ui_schemes(&state.cfg_path, &editor.snapshot, editor.uid, schemes, tool_lock_ms)
         }
     };
 

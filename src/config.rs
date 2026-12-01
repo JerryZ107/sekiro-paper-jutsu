@@ -209,12 +209,24 @@ impl Config {
         Frames::standard(self.art_queue_delay_frames)
     }
 
+    fn tool_lock_secs(&self, uid: Option<UID>) -> f32 {
+        uid.and_then(|id| self.tool_multi_lock_secs.get(&id).copied())
+            .unwrap_or(DEFAULT_TOOL_MULTI_LOCK_SECS)
+    }
+
     /// Lock window for re-triggering the same prosthetic after releasing the tail key.
     pub fn tool_lock(&self, uid: Option<UID>) -> Frames {
-        let secs = uid
-            .and_then(|id| self.tool_multi_lock_secs.get(&id).copied())
-            .unwrap_or(DEFAULT_TOOL_MULTI_LOCK_SECS);
-        Frames::standard(tool_multi_lock_secs_to_frames(secs))
+        Frames::standard(tool_multi_lock_secs_to_frames(self.tool_lock_secs(uid)))
+    }
+
+    /// The same multi-hit lock value in milliseconds, used by the JSON/UI layer.
+    pub fn tool_lock_ms(&self, uid: Option<UID>) -> u32 {
+        let secs = self.tool_lock_secs(uid);
+        if secs <= 0.0 {
+            0
+        } else {
+            (secs * 1000.0).round().clamp(1.0, 300_000.0) as u32
+        }
     }
 }
 

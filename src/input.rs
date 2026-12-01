@@ -298,7 +298,10 @@ impl DirectionBuffer {
 
     /// Convert the raw left stick into at most one directional token, using
     /// hysteresis so small stick drift does not create a new edge every frame.
-    /// Keyboard directions are used when the stick is inside the neutral zone.
+    /// The stick only wins a frame when it is actually deflected past its
+    /// threshold; a centered or drifting stick falls through to the keyboard,
+    /// so a connected gamepad no longer swallows WASD direction edges (and
+    /// keyboard-only play keeps working when the pad is present).
     pub fn update(
         &mut self,
         stick: Option<(f32, f32)>,
@@ -327,22 +330,22 @@ impl DirectionBuffer {
                 None => COMMON_THRESHOLD,
             };
 
-            if distance < threshold {
-                self.neutral = true;
-                return (false, false, false, false);
+            if distance >= threshold {
+                if self.neutral || self.last != Some(direction) {
+                    self.last = Some(direction);
+                }
+                self.neutral = false;
+                return match direction {
+                    ArtToken::Up => (true, false, false, false),
+                    ArtToken::Right => (false, true, false, false),
+                    ArtToken::Down => (false, false, true, false),
+                    ArtToken::Left => (false, false, false, true),
+                    _ => (up, right, down, left),
+                };
             }
 
-            if self.neutral || self.last != Some(direction) {
-                self.last = Some(direction);
-            }
-            self.neutral = false;
-            return match direction {
-                ArtToken::Up => (true, false, false, false),
-                ArtToken::Right => (false, true, false, false),
-                ArtToken::Down => (false, false, true, false),
-                ArtToken::Left => (false, false, false, true),
-                _ => (false, false, false, false),
-            };
+            self.neutral = true;
+            return (up, right, down, left);
         }
 
         self.neutral = !(up || right || down || left);
@@ -710,6 +713,7 @@ impl ArtComboWindow {
                 // used by three-key combos. Same-key pairs such as `ee` still
                 // work because the new press puts that key into `held`.
                 if pair_bound && !self.token_held(a) {
+                    log::debug!("ART_HOLD reject pair={:?}->{:?} held={:#013b} age={}", a, token, self.held, self.age);
                     if a == ArtToken::Block && token == ArtToken::Attack && self.age >= self.max_age_rl.as_actual() {
                         self.late_rl_rejected = true;
                     }
@@ -757,9 +761,14 @@ impl ArtComboWindow {
                     self.completed_this_frame = Some(triple);
                     (true, true)
                 } else {
-                    // Triple failed: do not keep a stale first/middle chain.
-                    self.clear();
-                    (false, false)
+                    // A failed triple still contributes its tail key. Treat it
+                    // as the first key of a fresh sequence so a following key
+                    // can start a new pair/triple immediately.
+                    self.first = Some(token);
+                    self.second = None;
+                    self.third = None;
+                    self.age = 0;
+                    (true, false)
                 }
             }
             (Some(_), Some(_), Some(_)) => {
@@ -1057,6 +1066,81 @@ mod test {
             |combo| combo == triple,
         );
         assert_eq!(w.take_completed(), Some(triple));
+    }
+
+    #[test]
+    fn failed_triple_retains_tail_key_as_new_sequence_start() {
+        let pair = ArtCombo::pair(ArtToken::Block, ArtToken::Up);
+        let mut w = ArtComboWindow::new(Frames::standard(18));
+
+        // Down -> Jump is an unbound pair prefix, so Jump becomes the middle
+        // key of a possible three-key combo.
+        w.tick_with(
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            |combo| combo == pair,
+        );
+        w.tick_with(
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            |combo| combo == pair,
+        );
+        assert!(w.awaiting_third());
+
+        // Down+Jump+Block is not bound. The failed triple's tail key (Block)
+        // must remain as the first key for the next sequence.
+        w.tick_with(
+            false,
+            false,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            |combo| combo == pair,
+        );
+        assert!(w.take_completed().is_none());
+        assert!(w.awaiting_second());
+        assert!(!w.awaiting_third());
+
+        // Forward while Block is still held now completes Block+Forward.
+        w.tick_with(
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            |combo| combo == pair,
+        );
+        assert_eq!(w.take_completed(), Some(pair));
     }
 
     #[test]

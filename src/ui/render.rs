@@ -262,6 +262,47 @@ impl UiPainter {
             false,
         );
 
+        if let (Some(label_rect), Some(input_rect)) = (l.tool_lock_label, l.tool_lock_input) {
+            text(
+                hdc,
+                label_rect,
+                i18n::pick("多段忍具触发时限：", "Prosthetic multi-hit lock:"),
+                (16 * scale / 100).clamp(12, 24),
+                MUTED,
+                false,
+                false,
+                false,
+            );
+            fill(hdc, input_rect, PANEL_2);
+            frame(
+                hdc,
+                input_rect,
+                if editor.tool_lock_is_active() {
+                    GOLD_BRIGHT
+                } else {
+                    GOLD
+                },
+                if editor.tool_lock_is_active() { 2 } else { 1 },
+            );
+            let value = if editor.tool_lock_text().is_empty() {
+                if editor.tool_lock_is_active() { "|" } else { "0" }.to_string()
+            } else if editor.tool_lock_is_active() {
+                format!("{}|", editor.tool_lock_text())
+            } else {
+                editor.tool_lock_text().to_string()
+            };
+            text(
+                hdc,
+                Rect::new(input_rect.l + 10, input_rect.t, input_rect.r - 10, input_rect.b),
+                &value,
+                (18 * scale / 100).clamp(14, 28),
+                TEXT,
+                true,
+                false,
+                false,
+            );
+        }
+
         let mode = editor.mode();
         let slots = editor.slots();
         for (i, rect) in l.slots.iter().copied().enumerate() {

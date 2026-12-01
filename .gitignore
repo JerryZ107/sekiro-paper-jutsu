@@ -7,6 +7,8 @@
 !/dist/zh/**
 !/dist/en/
 !/dist/en/**
+# Player keybind saves are never shipped in release packages.
+/dist/*/battle_instinct_keybinds.json
 /.cursor/
 # Local reverse-engineering references and extracted data, not part of the MOD
 /Smithbox/

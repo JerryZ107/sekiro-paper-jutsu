@@ -449,7 +449,13 @@ unsafe extern "system" fn game_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 return LRESULT(0);
             }
         }
-        WM_KEYUP | WM_CHAR | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_MOUSEWHEEL if open => return LRESULT(0),
+        WM_CHAR if open => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                super::on_char(ch);
+            }
+            return LRESULT(0);
+        }
+        WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_MOUSEWHEEL if open => return LRESULT(0),
         WM_MOUSEMOVE if open => {
             let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
