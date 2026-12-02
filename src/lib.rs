@@ -9,6 +9,7 @@ mod device;
 mod features;
 mod frame;
 mod game;
+mod game_flags;
 mod game_menu;
 mod hook_util;
 mod input;
@@ -360,6 +361,7 @@ fn modify(path: &Path) {
         menu_probe::start_menu_monitor();
         init_step(4, "reading config and creating Mod (this includes gamepad init)");
         let modification = Mod::new(&path)?;
+        game_flags::start_monitor();
         init_step(5, "Mod created");
         log::warn!(
             "perf: event-driven inventory refresh, no global keyboard hook, dynamic mouse hook, lock-free input state"

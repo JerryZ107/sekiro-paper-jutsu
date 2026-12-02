@@ -19,6 +19,7 @@ use crate::{
         prosthetic::ProstheticState,
     },
     game::{self, ID, UID},
+    game_flags,
     input::{ActionFrame, ArtCombo, ArtToken, DirectionBuffer},
     menu_probe,
 };
@@ -59,6 +60,15 @@ pub struct Mod {
     flow: Flow,
     combat_art: CombatArtState,
     disable_block: bool,
+    menu_switches_cooldown: u8,
+    menu_switches_logged: bool,
+    /// Warn once when the event-flag bridge cannot be resolved, so a silent
+    /// fallback to cfg defaults is visible in the log.
+    menu_bridge_warned: bool,
+    /// Master switch for the deflect-realign (pre-turn W) behavior. Follows the
+    /// in-game 纸人术 submenu (flag 1000703) once the flag bridge lands; until
+    /// then it is set from the cfg file only. Default on.
+    preturn_enabled: bool,
     /// Synthetic W owned by the pre-turn experiment. While `remaining` is
     /// nonzero, combo direction detection ignores this W.
     pretend_w_down: bool,
@@ -92,6 +102,14 @@ impl Mod {
         let emblem = Emblem::from_text(&cfg_text);
         let flow = Flow::from_text(&cfg_text);
         paper_guard::init_from_text(&cfg_text);
+        // Seed the cross-world canonical switches from the cfg-derived defaults
+        // so the first probe on a fresh (zeroed) world writes these bits back
+        // instead of adopting the zeros as "everything enabled".
+        game_flags::seed_defaults(game_flags::MenuSwitches {
+            paper_guard: paper_guard::is_enabled(),
+            flow: flow.is_enabled(),
+            preturn: preturn_enabled_from_text(&cfg_text),
+        });
         let combat_art = CombatArtState::new(config.rl_window());
         install_physical_w_tracker();
         let modification = Mod {
@@ -116,6 +134,10 @@ impl Mod {
             prev_crouch_action: false,
             prosthetic: ProstheticState::new(),
             disable_block: false,
+            menu_switches_cooldown: 0,
+            menu_switches_logged: false,
+            menu_bridge_warned: false,
+            preturn_enabled: preturn_enabled_from_text(&cfg_text),
             pretend_w_down: false,
             pretend_w_remaining: 0,
             pretend_w_release_after_frame: false,
@@ -187,6 +209,42 @@ impl Mod {
         self.pretend_w_release_after_frame = false;
         self.pretend_w_mask_after = 0;
     }
+
+    fn sync_menu_switches(&mut self) {
+        if self.menu_switches_cooldown > 0 {
+            self.menu_switches_cooldown -= 1;
+            return;
+        }
+        self.menu_switches_cooldown = 10;
+
+        let Some(switches) = game_flags::menu_switches() else {
+            if !self.menu_bridge_warned {
+                self.menu_bridge_warned = true;
+                log::warn!("menu switches: event flag bridge unavailable, falling back to cfg defaults");
+            }
+            return;
+        };
+        self.menu_bridge_warned = false;
+        if !self.menu_switches_logged {
+            self.menu_switches_logged = true;
+            log::warn!(
+                "menu switches: paper_guard={} flow={} deflect_realign={}",
+                switches.paper_guard,
+                switches.flow,
+                switches.preturn
+            );
+        }
+        if self.preturn_enabled != switches.preturn {
+            log::warn!("deflect realign: menu switch enabled={}", switches.preturn);
+        }
+        paper_guard::set_enabled(switches.paper_guard);
+        self.flow.set_enabled(switches.flow);
+        if self.preturn_enabled && !switches.preturn {
+            self.release_pretend_w();
+        }
+        self.preturn_enabled = switches.preturn;
+    }
+
     fn instant_art_candidate(&self, frame: ActionFrame) -> Option<(ArtCombo, UID)> {
         const DIRECTIONS: [ArtToken; 4] = [ArtToken::Up, ArtToken::Right, ArtToken::Down, ArtToken::Left];
         let mut candidates = [ArtCombo::empty(); 16];
@@ -347,6 +405,7 @@ impl Mod {
             }
         }
         self.refresh_available_bindings(false);
+        self.sync_menu_switches();
         let has_available_arts = !self.config.arts.is_empty() || !self.config.instant_arts.is_empty();
 
         self.emblem.tick();
@@ -422,7 +481,7 @@ impl Mod {
         // Only guard presses start the experimental pre-turn. Attack, arts,
         // prosthetic and instant-art paths are deliberately left untouched.
         let mut preturn_reason: Option<&'static str> = None;
-        if blocked_just_now {
+        if blocked_just_now && self.preturn_enabled {
             preturn_reason = Some("block_press");
         }
 
@@ -859,6 +918,33 @@ where
 fn filter_config_by_availability(config: &mut Config) {
     filter_config_by_availability_with(config, is_uid_available);
 }
+
+fn preturn_enabled_from_text(text: &str) -> bool {
+    let mut enabled = true;
+    for line in text.lines() {
+        let Some((key, value)) = split_cfg_key_value(line) else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "防御回正" | "防御朝向回正" | "deflect realign" | "deflect realign enabled" | "pre-turn w" => {
+                enabled = parse_cfg_bool(value);
+            }
+            _ => {}
+        }
+    }
+    enabled
+}
+
+fn split_cfg_key_value(line: &str) -> Option<(&str, &str)> {
+    let body = line.trim().trim_start_matches('#').trim();
+    body.split_once([':', '：'])
+}
+
+fn parse_cfg_bool(raw: &str) -> bool {
+    let value = raw.trim().to_ascii_lowercase();
+    matches!(value.as_str(), "1" | "开" | "on" | "true" | "yes" | "是") || value.starts_with('开')
+}
+
 //----------------------------------------------------------------------------
 //
 //  Wrappers of functions from the original game
@@ -962,5 +1048,14 @@ mod availability_tests {
 
         let combo = ArtCombo::pair(ArtToken::Block, ArtToken::Crouch);
         assert_eq!(combo_action_mask(combo), BLOCK | CROUCH);
+    }
+
+    #[test]
+    fn deflect_realign_defaults_on_and_parses_cfg_offs() {
+        assert!(preturn_enabled_from_text(""));
+        assert!(preturn_enabled_from_text("deflect realign: on"));
+        assert!(!preturn_enabled_from_text("deflect realign: off"));
+        assert!(preturn_enabled_from_text(include_str!("../res/battle_instinct.cfg")));
+        assert!(preturn_enabled_from_text(include_str!("../res/battle_instinct_zh.cfg")));
     }
 }

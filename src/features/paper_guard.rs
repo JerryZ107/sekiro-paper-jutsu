@@ -29,7 +29,7 @@ use std::{
     ffi::c_void,
     sync::{
         OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -86,7 +86,7 @@ impl EmblemStock {
 }
 
 struct PaperGuard {
-    enabled: bool,
+    enabled: AtomicBool,
     debug: bool,
     /// Last damage-info pointer whose page range was already validated.
     last_damage_info: AtomicUsize,
@@ -95,7 +95,7 @@ struct PaperGuard {
 impl PaperGuard {
     fn from_text(text: &str) -> PaperGuard {
         let mut guard = PaperGuard {
-            enabled: true,
+            enabled: AtomicBool::new(true),
             debug: false,
             last_damage_info: AtomicUsize::new(0),
         };
@@ -106,7 +106,7 @@ impl PaperGuard {
                 };
                 match key.trim().to_ascii_lowercase().as_str() {
                     "纸人减伤功能" | "paper guard" | "paper guard enabled" => {
-                        guard.enabled = parse_bool(value);
+                        guard.enabled.store(parse_bool(value), Ordering::Release);
                     }
                     "纸人减伤调试日志" | "paper guard debug" => {
                         guard.debug = parse_bool(value);
@@ -115,7 +115,11 @@ impl PaperGuard {
                 }
             }
         }
-        log::warn!("paper guard settings: enabled={} debug={}", guard.enabled, guard.debug);
+        log::warn!(
+            "paper guard settings: enabled={} debug={}",
+            guard.enabled.load(Ordering::Acquire),
+            guard.debug
+        );
         guard
     }
 
@@ -137,11 +141,28 @@ pub fn init_from_text(text: &str) {
     }
 }
 
+/// Called on the game thread while menu flags are synchronized.
+pub fn set_enabled(enabled: bool) {
+    let Some(guard) = INSTANCE.get() else {
+        return;
+    };
+    let previous = guard.enabled.swap(enabled, Ordering::AcqRel);
+    if previous != enabled {
+        log::warn!("paper guard: menu switch enabled={enabled}");
+    }
+}
+
+/// Current cfg-derived state, used to seed the cross-world canonical switches
+/// before the first flag probe runs.
+pub fn is_enabled() -> bool {
+    INSTANCE.get().is_none_or(|guard| guard.enabled.load(Ordering::Acquire))
+}
+
 /// Called before the game's damage reaction function. Scales the HP-damage
 /// field in place and returns enough information to spend paper afterwards.
 pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<PendingHit> {
     let guard = INSTANCE.get()?;
-    if !guard.enabled || damage_info.is_null() || hp_before <= 0 {
+    if !guard.enabled.load(Ordering::Acquire) || damage_info.is_null() || hp_before <= 0 {
         return None;
     }
     let damage_info_addr = damage_info as usize;

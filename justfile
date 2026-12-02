@@ -16,6 +16,8 @@ bat:
 dist:
     cargo build --release --workspace
     mkdir -p "./dist/zh/mods/param/gameparam" "./dist/en/mods/param/gameparam"
+    mkdir -p "./dist/zh/mods/script/talk" "./dist/en/mods/script/talk"
+    mkdir -p "./dist/zh/mods/msg/zhocn" "./dist/en/mods/msg/engus"
     cp "./target/release/sekiro_battle_instinct.dll" "./dist/zh/dinput8.dll"
     cp "./target/release/sekiro_battle_instinct.dll" "./dist/en/dinput8.dll"
     cp "./target/release/version.dll" "./dist/zh/version.dll"
@@ -31,6 +33,10 @@ dist:
     cp -f "./third_party/modengine/modengine.ini" "./dist/en/modengine.ini"
     cp -f "./third_party/gameparam/gameparam.parambnd.dcx" "./dist/zh/mods/param/gameparam/gameparam.parambnd.dcx"
     cp -f "./third_party/gameparam/gameparam.parambnd.dcx" "./dist/en/mods/param/gameparam/gameparam.parambnd.dcx"
+    cp -f "./res/talk/m00_00_00_00.talkesdbnd.dcx" "./dist/zh/mods/script/talk/m00_00_00_00.talkesdbnd.dcx"
+    cp -f "./res/talk/m00_00_00_00.talkesdbnd.dcx" "./dist/en/mods/script/talk/m00_00_00_00.talkesdbnd.dcx"
+    cp -f "./res/msg/zhocn/menu.msgbnd.dcx" "./dist/zh/mods/msg/zhocn/menu.msgbnd.dcx"
+    cp -f "./res/msg/engus/menu.msgbnd.dcx" "./dist/en/mods/msg/engus/menu.msgbnd.dcx"
     rm -f "./dist/zh/纸人挂.bat" "./dist/en/paperman.bat"
 
 # 打两个发布 zip。

@@ -12,6 +12,7 @@ anyhow = "1.0.94"
 log = "0.4"
 fern = "0.6"
 chrono = "0.4"
+from-singleton = "3.0.1"
 minhook = "0.9.0"
 gilrs = "0.11.0"
 

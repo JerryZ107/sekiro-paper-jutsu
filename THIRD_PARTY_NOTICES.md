@@ -18,4 +18,12 @@ This repository bundles the following third-party components for convenience:
   for Paper Doll Drift. All rights remain with the Resurrection authors.
 
 If you are a rights holder and want a bundled file removed, please open an issue in this
-repository.
+ repository.
+
+## from-singleton
+
+- Author: Dasaav
+- Upstream: <https://github.com/Dasaav-dsv/from-singleton>
+- License: MIT OR Apache-2.0
+- Use: resolves `SprjEventFlagMan` through Sekiro's DLRF reflection table so the
+  bonfire menu switches can be read without a version-specific singleton RVA.

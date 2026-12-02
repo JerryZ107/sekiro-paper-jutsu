@@ -17,3 +17,8 @@
 /dmg_event_factory.txt
 /env_*.txt
 /sm_vtable_disasm.txt
+# TalkESD toolchain downloads and round-trip work files
+/sekmod-tools/
+/_tutorial_analysis/
+__pycache__/
+*.pyc
