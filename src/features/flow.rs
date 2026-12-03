@@ -395,24 +395,6 @@ impl Flow {
         }
     }
 
-    /// Menu flags are synchronized before the damage queue is consumed. Keep
-    /// the existing one-shot stacks when this method sees no state change.
-    pub fn set_enabled(&mut self, enabled: bool) {
-        if self.config.enabled == enabled {
-            return;
-        }
-        self.config.enabled = enabled;
-        if !enabled {
-            self.state.reset();
-        }
-        log::warn!("flow: menu switch enabled={enabled}");
-    }
-
-    /// Current cfg-derived state, used to seed the cross-world canonical
-    /// switches before the first flag probe runs.
-    pub fn is_enabled(&self) -> bool {
-        self.config.enabled
-    }
 }
 
 fn split_kv(line: &str) -> Option<(&str, &str)> {

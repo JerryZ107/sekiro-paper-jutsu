@@ -19,7 +19,6 @@ use crate::{
         prosthetic::ProstheticState,
     },
     game::{self, ID, UID},
-    game_flags,
     input::{ActionFrame, ArtCombo, ArtToken, DirectionBuffer},
     menu_probe,
 };
@@ -60,14 +59,8 @@ pub struct Mod {
     flow: Flow,
     combat_art: CombatArtState,
     disable_block: bool,
-    menu_switches_cooldown: u8,
-    menu_switches_logged: bool,
-    /// Warn once when the event-flag bridge cannot be resolved, so a silent
-    /// fallback to cfg defaults is visible in the log.
-    menu_bridge_warned: bool,
-    /// Master switch for the deflect-realign (pre-turn W) behavior. Follows the
-    /// in-game 纸人术 submenu (flag 1000703) once the flag bridge lands; until
-    /// then it is set from the cfg file only. Default on.
+    /// Master switch for the deflect-realign (pre-turn W) behavior. Sourced
+    /// only from the cfg file (`防御回正` / `deflect realign`). Default on.
     preturn_enabled: bool,
     /// Synthetic W owned by the pre-turn experiment. While `remaining` is
     /// nonzero, combo direction detection ignores this W.
@@ -102,14 +95,6 @@ impl Mod {
         let emblem = Emblem::from_text(&cfg_text);
         let flow = Flow::from_text(&cfg_text);
         paper_guard::init_from_text(&cfg_text);
-        // Seed the cross-world canonical switches from the cfg-derived defaults
-        // so the first probe on a fresh (zeroed) world writes these bits back
-        // instead of adopting the zeros as "everything enabled".
-        game_flags::seed_defaults(game_flags::MenuSwitches {
-            paper_guard: paper_guard::is_enabled(),
-            flow: flow.is_enabled(),
-            preturn: preturn_enabled_from_text(&cfg_text),
-        });
         let combat_art = CombatArtState::new(config.rl_window());
         install_physical_w_tracker();
         let modification = Mod {
@@ -134,9 +119,6 @@ impl Mod {
             prev_crouch_action: false,
             prosthetic: ProstheticState::new(),
             disable_block: false,
-            menu_switches_cooldown: 0,
-            menu_switches_logged: false,
-            menu_bridge_warned: false,
             preturn_enabled: preturn_enabled_from_text(&cfg_text),
             pretend_w_down: false,
             pretend_w_remaining: 0,
@@ -208,41 +190,6 @@ impl Mod {
         self.prosthetic.tools_inited = false;
         self.pretend_w_release_after_frame = false;
         self.pretend_w_mask_after = 0;
-    }
-
-    fn sync_menu_switches(&mut self) {
-        if self.menu_switches_cooldown > 0 {
-            self.menu_switches_cooldown -= 1;
-            return;
-        }
-        self.menu_switches_cooldown = 10;
-
-        let Some(switches) = game_flags::menu_switches() else {
-            if !self.menu_bridge_warned {
-                self.menu_bridge_warned = true;
-                log::warn!("menu switches: event flag bridge unavailable, falling back to cfg defaults");
-            }
-            return;
-        };
-        self.menu_bridge_warned = false;
-        if !self.menu_switches_logged {
-            self.menu_switches_logged = true;
-            log::warn!(
-                "menu switches: paper_guard={} flow={} deflect_realign={}",
-                switches.paper_guard,
-                switches.flow,
-                switches.preturn
-            );
-        }
-        if self.preturn_enabled != switches.preturn {
-            log::warn!("deflect realign: menu switch enabled={}", switches.preturn);
-        }
-        paper_guard::set_enabled(switches.paper_guard);
-        self.flow.set_enabled(switches.flow);
-        if self.preturn_enabled && !switches.preturn {
-            self.release_pretend_w();
-        }
-        self.preturn_enabled = switches.preturn;
     }
 
     fn instant_art_candidate(&self, frame: ActionFrame) -> Option<(ArtCombo, UID)> {
@@ -405,7 +352,6 @@ impl Mod {
             }
         }
         self.refresh_available_bindings(false);
-        self.sync_menu_switches();
         let has_available_arts = !self.config.arts.is_empty() || !self.config.instant_arts.is_empty();
 
         self.emblem.tick();

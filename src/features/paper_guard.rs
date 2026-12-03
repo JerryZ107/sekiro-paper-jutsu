@@ -141,23 +141,6 @@ pub fn init_from_text(text: &str) {
     }
 }
 
-/// Called on the game thread while menu flags are synchronized.
-pub fn set_enabled(enabled: bool) {
-    let Some(guard) = INSTANCE.get() else {
-        return;
-    };
-    let previous = guard.enabled.swap(enabled, Ordering::AcqRel);
-    if previous != enabled {
-        log::warn!("paper guard: menu switch enabled={enabled}");
-    }
-}
-
-/// Current cfg-derived state, used to seed the cross-world canonical switches
-/// before the first flag probe runs.
-pub fn is_enabled() -> bool {
-    INSTANCE.get().is_none_or(|guard| guard.enabled.load(Ordering::Acquire))
-}
-
 /// Called before the game's damage reaction function. Scales the HP-damage
 /// field in place and returns enough information to spend paper afterwards.
 pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<PendingHit> {
