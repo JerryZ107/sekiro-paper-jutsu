@@ -13,6 +13,7 @@
     {"uid":6100,"keys":["Block","Crouch"]},
     {"uid":7000,"keys":["Down","Attack"]},
     {"uid":7000,"keys":["Attack","Down"]},
+    {"uid":7000,"keys":["Up","Attack"]},
     {"uid":7100,"keys":["Interact","Interact"]},
     {"uid":7100,"keys":["Up","Sprint","Attack"]},
     {"uid":7200,"keys":["Up","Interact","Block"]},

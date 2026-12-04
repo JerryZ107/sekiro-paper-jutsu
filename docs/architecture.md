@@ -41,10 +41,11 @@
 ## 第三轮：上游输入/配置/初始化迁移
 
 - `DirectionBuffer` 移植上游摇杆阈值：`0.85` 普通、`0.4` 反向弹、`0.9` 旋转，并保留 neutral 状态，避免摇杆漂移产生伪方向边沿。
-- `ComboTable<K,T>` 以 8-bit 索引的固定数组替代 `HashMap<ArtCombo/ToolCombo, UID>`；instant art 改为按当前边沿生成候选组合后直接查表，不再扫描全部绑定。
+- `ComboTable<K,T>` 以 8-bit 索引的固定数组替代 `HashMap<ArtCombo/ToolCombo, UID>`，按组合直接查表，不再扫描全部绑定。瞬发武技已彻底移除。
 - 忍具已装备在其他槽位时，优先调用原生 `set_equipped_prosthetic` 激活该槽，而不是交换背包行。
 - `game.rs` 统一 `resolve_pointer_chain`，并缓存 PlayerIns / SprjChrDataModule，菜单关闭时失效。
 - 启动阶段只读取/解析一次 `battle_instinct.cfg`，同一份文本传给 Emblem/Flow/PaperGuard。
+- 键位不再由 cfg 提供：唯一来源是 `battle_instinct_keybinds.json`；缺失时新建空 JSON，之后始终复用玩家 JSON。发布包不自带键位预设，也不会自动导入任何预设；玩家自行改名的键位文件才会被读取。
 - Overlay 缓存 swap-chain 尺寸和编译后的 shader bytecode，ResizeBuffers 重建 renderer 时不再重复 `D3DCompile`。
 
 ## 第四轮：帧率自适应计时

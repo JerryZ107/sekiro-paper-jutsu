@@ -55,11 +55,9 @@ impl Lang {
 
     pub(crate) fn source_label(self, source: BindingSource) -> &'static str {
         match (self, source) {
-            (Lang::Zh, BindingSource::Cfg) => "来源：cfg",
-            (Lang::Zh, BindingSource::UiOverride) => "来源：UI 覆盖",
+            (Lang::Zh, BindingSource::Json) => "来源：键位 JSON",
             (Lang::Zh, BindingSource::None) => "来源：未配置",
-            (Lang::En, BindingSource::Cfg) => "Source: cfg",
-            (Lang::En, BindingSource::UiOverride) => "Source: UI override",
+            (Lang::En, BindingSource::Json) => "Source: keybind JSON",
             (Lang::En, BindingSource::None) => "Source: unset",
         }
     }
@@ -228,6 +226,7 @@ mod tests {
     fn english_ui_labels_are_localized() {
         assert_eq!(Lang::En.key_label(KeyToken::ProstheticSwitch), "Switch Tool");
         assert_eq!(Lang::En.category_label(BindingCategory::CombatArt), "Combat Art");
+        assert_eq!(Lang::En.source_label(BindingSource::Json), "Source: keybind JSON");
         assert_eq!(Lang::En.source_label(BindingSource::None), "Source: unset");
     }
 }

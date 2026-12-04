@@ -111,7 +111,7 @@ mod tests {
         BindingEntry {
             uid,
             keys,
-            source: BindingSource::Cfg,
+            source: BindingSource::Json,
         }
     }
 

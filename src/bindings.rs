@@ -75,22 +75,6 @@ impl KeyToken {
         matches!(self, KeyToken::ProstheticUse | KeyToken::ProstheticSwitch)
     }
 
-    pub fn from_art(token: ArtToken) -> KeyToken {
-        match token {
-            ArtToken::Up => KeyToken::Up,
-            ArtToken::Right => KeyToken::Right,
-            ArtToken::Down => KeyToken::Down,
-            ArtToken::Left => KeyToken::Left,
-            ArtToken::Block => KeyToken::Block,
-            ArtToken::Attack => KeyToken::Attack,
-            ArtToken::Interact => KeyToken::Interact,
-            ArtToken::Grapple => KeyToken::Grapple,
-            ArtToken::Jump => KeyToken::Jump,
-            ArtToken::Sprint => KeyToken::Sprint,
-            ArtToken::Crouch => KeyToken::Crouch,
-        }
-    }
-
     pub fn to_art(self) -> Option<ArtToken> {
         Some(match self {
             KeyToken::Up => ArtToken::Up,
@@ -106,23 +90,6 @@ impl KeyToken {
             KeyToken::Crouch => ArtToken::Crouch,
             KeyToken::ProstheticUse | KeyToken::ProstheticSwitch => return None,
         })
-    }
-
-    pub fn from_tool_first(token: ToolFirst) -> KeyToken {
-        match token {
-            ToolFirst::Up => KeyToken::Up,
-            ToolFirst::Right => KeyToken::Right,
-            ToolFirst::Down => KeyToken::Down,
-            ToolFirst::Left => KeyToken::Left,
-            ToolFirst::Block => KeyToken::Block,
-            ToolFirst::Attack => KeyToken::Attack,
-            ToolFirst::Interact => KeyToken::Interact,
-            ToolFirst::Grapple => KeyToken::Grapple,
-            ToolFirst::Jump => KeyToken::Jump,
-            ToolFirst::Sprint => KeyToken::Sprint,
-            ToolFirst::Crouch => KeyToken::Crouch,
-            ToolFirst::Switch => KeyToken::ProstheticSwitch,
-        }
     }
 
     pub fn to_tool_first(self) -> Option<ToolFirst> {
@@ -141,20 +108,6 @@ impl KeyToken {
             KeyToken::ProstheticSwitch => ToolFirst::Switch,
             KeyToken::ProstheticUse => return None,
         })
-    }
-
-    pub fn from_tool_tail(token: ToolTail) -> KeyToken {
-        match token {
-            ToolTail::Switch => KeyToken::ProstheticSwitch,
-            ToolTail::Use => KeyToken::ProstheticUse,
-            ToolTail::Block => KeyToken::Block,
-            ToolTail::Attack => KeyToken::Attack,
-            ToolTail::Interact => KeyToken::Interact,
-            ToolTail::Grapple => KeyToken::Grapple,
-            ToolTail::Jump => KeyToken::Jump,
-            ToolTail::Sprint => KeyToken::Sprint,
-            ToolTail::Crouch => KeyToken::Crouch,
-        }
     }
 
     pub fn to_tool_tail(self) -> Option<ToolTail> {
@@ -228,8 +181,7 @@ pub fn category_for_uid(uid: u32) -> Option<BindingCategory> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingSource {
-    Cfg,
-    UiOverride,
+    Json,
     None,
 }
 
@@ -257,7 +209,15 @@ impl UiBindings {
     pub fn load(cfg_path: &Path) -> Result<UiBindings> {
         let path = Self::path_for_cfg(cfg_path);
         if !path.exists() {
-            return Ok(UiBindings::default());
+            // A missing player JSON starts empty. `battle_instinct_keybinds.json2`
+            // is deliberately dormant: the game never reads it. Rename it to
+            // `.json` manually when you want to activate that preset.
+            let ui = UiBindings::default();
+            match ui.save(cfg_path) {
+                Ok(()) => log::info!("keybinds: created empty {}", path.display()),
+                Err(error) => log::warn!("keybinds: cannot create {}: {error:#}", path.display()),
+            }
+            return Ok(ui);
         }
         let text = fs::read_to_string(&path).with_context(|| format!("read keybind JSON {}", path.display()))?;
         Self::parse(&text).with_context(|| format!("parse keybind JSON {}", path.display()))
@@ -455,7 +415,7 @@ pub struct BindingSnapshot {
     /// appear multiple times, in the order it should be shown in the editor.
     pub entries: Vec<BindingEntry>,
     pub names: HashMap<u32, String>,
-    /// Effective per-UID multi-hit lock in milliseconds, after CFG + JSON merge.
+    /// Effective per-UID multi-hit lock in milliseconds from JSON overrides.
     pub tool_lock_ms: HashMap<u32, u32>,
     /// UIDs whose multi-hit lock is explicitly overridden by the JSON file.
     pub tool_lock_override_ms: HashSet<u32>,
@@ -469,118 +429,29 @@ impl BindingSnapshot {
     }
 
     fn from_config(cfg_path: &Path, config: &Config, ui: &UiBindings) -> BindingSnapshot {
+        // cfg is no longer a keybind source. The JSON file is authoritative;
+        // parse_names below still reads the cfg only for display names.
         let mut entries = Vec::new();
-        let mut seen = HashSet::<(u32, Vec<KeyToken>)>::new();
-        let overridden: HashSet<u32> = ui.entries.keys().copied().collect();
-        let disabled = ui.disabled.clone();
-        let mut push = |uid: u32, keys: Vec<KeyToken>| {
-            if overridden.contains(&uid) || disabled.contains(&uid) {
-                return;
-            }
-            let key = (uid, keys.clone());
-            if seen.insert(key) {
-                entries.push(BindingEntry {
-                    uid,
-                    keys,
-                    source: BindingSource::Cfg,
-                });
-            }
-        };
-
-        // Config maps are unordered. Sort only the cfg-derived sequences so
-        // the editor has a deterministic "first scheme"; UI override order is
-        // preserved from the JSON array below.
-        let mut art_entries = Vec::<(u32, Vec<KeyToken>)>::new();
-        for combo in config.arts.keys().chain(config.instant_arts.keys()) {
-            let (Some(first), Some(second)) = (combo.first(), combo.second()) else {
-                continue;
-            };
-            let uid = config
-                .instant_arts
-                .get(combo)
-                .or_else(|| config.arts.get(combo))
-                .copied();
-            if let Some(uid) = uid {
-                let mut keys = vec![KeyToken::from_art(first), KeyToken::from_art(second)];
-                if let Some(third) = combo.third() {
-                    keys.push(KeyToken::from_art(third));
-                }
-                art_entries.push((uid, keys));
-            }
-        }
-        art_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_slice().cmp(b.1.as_slice())));
-        for (uid, keys) in art_entries {
-            push(uid, keys);
-        }
-
-        let mut tool_entries = Vec::<(u32, Vec<KeyToken>)>::new();
-        for (combo, uid) in &config.tools {
-            tool_entries.push((
-                *uid,
-                vec![
-                    KeyToken::from_tool_first(combo.first),
-                    KeyToken::from_tool_tail(combo.tail),
-                ],
-            ));
-        }
-        for (combo, uid) in &config.tools3 {
-            tool_entries.push((
-                *uid,
-                vec![
-                    KeyToken::from_tool_first(combo.first),
-                    KeyToken::from_tool_first(combo.middle),
-                    KeyToken::from_tool_tail(combo.tail),
-                ],
-            ));
-        }
-        tool_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_slice().cmp(b.1.as_slice())));
-        for (uid, keys) in tool_entries {
-            push(uid, keys);
-        }
-        if let Some(uid) = config.tool_on_t {
-            push(uid, vec![KeyToken::ProstheticUse]);
-        }
-        if let Some(uid) = config.tool_on_q {
-            push(uid, vec![KeyToken::ProstheticSwitch]);
-        }
-
         for (uid, schemes) in &ui.entries {
-            if disabled.contains(uid) {
+            if ui.disabled.contains(uid) {
                 continue;
             }
             for keys in schemes {
-                let key = (*uid, keys.clone());
-                if seen.insert(key) {
-                    entries.push(BindingEntry {
-                        uid: *uid,
-                        keys: keys.clone(),
-                        source: BindingSource::UiOverride,
-                    });
-                }
+                entries.push(BindingEntry {
+                    uid: *uid,
+                    keys: keys.clone(),
+                    source: BindingSource::Json,
+                });
             }
         }
-
-        // Stable sort by UID: configured order above and JSON order for UI
-        // overrides are both preserved within one UID.
-        entries.sort_by_key(|e| e.uid);
+        // Stable sort keeps the JSON scheme order within one UID.
+        entries.sort_by_key(|entry| entry.uid);
 
         let mut tool_lock_ms = HashMap::new();
-        let mut remember_lock = |uid: u32| {
+        for uid in ui.entries.keys().chain(ui.tool_lock_ms.keys()) {
             tool_lock_ms
-                .entry(uid)
-                .or_insert_with(|| config.tool_lock_ms(Some(uid)));
-        };
-        for uid in config.tools.values().chain(config.tools3.values()) {
-            remember_lock(*uid);
-        }
-        if let Some(uid) = config.tool_on_t {
-            remember_lock(uid);
-        }
-        if let Some(uid) = config.tool_on_q {
-            remember_lock(uid);
-        }
-        for uid in ui.entries.keys() {
-            remember_lock(*uid);
+                .entry(*uid)
+                .or_insert_with(|| config.tool_lock_ms(Some(*uid)));
         }
         let mut tool_lock_override_ms = HashSet::new();
         for (uid, ms) in &ui.tool_lock_ms {
@@ -594,11 +465,6 @@ impl BindingSnapshot {
             tool_lock_ms,
             tool_lock_override_ms,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn current_entry(&self, uid: u32) -> Option<&BindingEntry> {
-        self.entries.iter().find(|entry| entry.uid == uid)
     }
 
     pub fn entries_for_uid(&self, uid: u32) -> Vec<&BindingEntry> {
@@ -636,6 +502,13 @@ impl BindingSnapshot {
     }
 }
 
+/// A cfg line's trailing bind token, e.g. `ee`, `r↑`, `↑rq`, `t-0.5s`.
+/// Names themselves are kept intact; the cfg is a display-name source only.
+fn is_motion_token(token: &str) -> bool {
+    const MOTION_CHARS: &str = "↑↓←→rlefqjtscRLEFQJTSC/-.";
+    !token.is_empty() && token.chars().all(|c| c.is_ascii_digit() || MOTION_CHARS.contains(c))
+}
+
 pub fn parse_names(cfg_path: &Path) -> HashMap<u32, String> {
     let Ok(text) = fs::read_to_string(cfg_path) else {
         return HashMap::new();
@@ -660,15 +533,7 @@ pub fn parse_names(cfg_path: &Path) -> HashMap<u32, String> {
             continue;
         }
         let rest = &tokens[1..];
-        let last_is_motion = rest.last().is_some_and(|token| {
-            token.chars().all(|c| {
-                c.is_ascii_alphanumeric()
-                    || matches!(
-                        c,
-                        '↑' | '↓' | '←' | '→' | 'r' | 'l' | 'e' | 'f' | 'q' | 't' | '/' | '-' | '.' | 's'
-                    )
-            })
-        });
+        let last_is_motion = rest.last().is_some_and(|token| is_motion_token(token));
         let name_end = if rest.len() >= 2 && last_is_motion {
             rest.len() - 1
         } else {
@@ -697,7 +562,7 @@ pub fn load_effective_config(cfg_path: &Path) -> Result<Config> {
     load_effective_config_from_text(cfg_path, &text)
 }
 
-/// Parse the cfg once and apply the persisted UI bindings. Startup passes the
+/// Parse the cfg once and apply the persisted JSON keybinds. Startup passes the
 /// same text to Emblem/Flow/PaperGuard instead of reading the file four times.
 pub fn load_effective_config_from_text(cfg_path: &Path, text: &str) -> Result<Config> {
     let mut config = Config::from(text);
@@ -706,11 +571,9 @@ pub fn load_effective_config_from_text(cfg_path: &Path, text: &str) -> Result<Co
     Ok(config)
 }
 pub fn apply_to_config(config: &mut Config, ui: &UiBindings) -> Result<()> {
-    let instant_uids: HashSet<u32> = config.instant_arts.values().copied().collect();
     let managed_uids: HashSet<u32> = ui.entries.keys().chain(ui.disabled.iter()).copied().collect();
     for uid in managed_uids {
         config.arts.retain(|_, value| *value != uid);
-        config.instant_arts.retain(|_, value| *value != uid);
         config.tools.retain(|_, value| *value != uid);
         config.tools3.retain(|_, value| *value != uid);
         if config.tool_on_t == Some(uid) {
@@ -746,15 +609,7 @@ pub fn apply_to_config(config: &mut Config, ui: &UiBindings) -> Result<()> {
                         }
                         None => ArtCombo::pair(first, second),
                     };
-                    if instant_uids.contains(uid) {
-                        if config
-                            .instant_arts
-                            .insert(combo, *uid)
-                            .is_some_and(|previous| previous != *uid)
-                        {
-                            return Err(anyhow!("招式键位冲突"));
-                        }
-                    } else if config.arts.insert(combo, *uid).is_some_and(|previous| previous != *uid) {
+                    if config.arts.insert(combo, *uid).is_some_and(|previous| previous != *uid) {
                         return Err(anyhow!("招式键位冲突"));
                     }
                 }
@@ -830,8 +685,8 @@ pub fn save_ui_schemes(
 }
 
 /// Save a complete scheme set and remove only the exact conflicting schemes
-/// owned by other UIDs. All their remaining schemes are preserved as UI
-/// overrides.
+/// owned by other UIDs. All their remaining schemes are preserved in the
+/// player JSON.
 pub fn save_ui_schemes_overwrite(
     cfg_path: &Path,
     snapshot: &BindingSnapshot,
@@ -890,8 +745,8 @@ fn set_tool_lock_override(ui: &mut UiBindings, uid: u32, tool_lock_ms: Option<u3
     }
 }
 
-/// Remove every trigger binding for `uid`. The UID stays disabled in the UI
-/// override file so a cfg-sourced bind cannot reappear after the reset.
+/// Remove every trigger binding for `uid`. The UID stays disabled in the player
+/// JSON so it cannot reappear after the reset.
 pub fn reset_ui_binding(cfg_path: &Path, uid: u32) -> Result<()> {
     if category_for_uid(uid).is_none() {
         return Err(anyhow!("invalid UID {uid}"));
@@ -983,7 +838,7 @@ mod tests {
             entries: vec![BindingEntry {
                 uid: 7100,
                 keys: vec![KeyToken::Interact, KeyToken::Attack],
-                source: BindingSource::Cfg,
+                source: BindingSource::Json,
             }],
             names: HashMap::new(),
             tool_lock_ms: HashMap::new(),
@@ -999,13 +854,7 @@ mod tests {
     fn json_save_roundtrip_preserves_all_schemes_and_order() {
         let dir = temp_dir("bindings");
         let cfg = dir.join("battle_instinct.cfg");
-        std::fs::write(
-            &cfg,
-            "7100 一字斩·二连 ee
-70500 手里剑 t-0s
-",
-        )
-        .unwrap();
+        std::fs::write(&cfg, "7100 Ichimonji: Double\n70500 Lazulite Shuriken\n").unwrap();
         let snapshot = BindingSnapshot::load(&cfg).unwrap();
         let schemes = vec![
             vec![KeyToken::Interact, KeyToken::Attack],
@@ -1024,8 +873,80 @@ mod tests {
     }
 
     #[test]
+    fn parse_names_keeps_multiword_names_and_drops_motion_tokens() {
+        let dir = temp_dir("names");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(
+            &cfg,
+            "7100 Ichimonji: Double ee\n5500 Ashina Cross\n70500 Lazulite Shuriken t-0.5s\n",
+        )
+        .unwrap();
+        let names = parse_names(&cfg);
+        assert_eq!(names.get(&7100).map(String::as_str), Some("Ichimonji: Double"));
+        assert_eq!(names.get(&5500).map(String::as_str), Some("Ashina Cross"));
+        assert_eq!(names.get(&70500).map(String::as_str), Some("Lazulite Shuriken"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shipped_cfg_names_survive_the_cfg_bind_disable() {
+        let en = parse_names(Path::new("res/battle_instinct.cfg"));
+        assert_eq!(en.get(&7100).map(String::as_str), Some("Ichimonji: Double"));
+        assert_eq!(en.get(&5500).map(String::as_str), Some("Ashina Cross"));
+        let zh = parse_names(Path::new("res/battle_instinct_zh.cfg"));
+        assert_eq!(zh.get(&7100).map(String::as_str), Some("一字斩·二连"));
+        assert_eq!(zh.get(&5500).map(String::as_str), Some("绝技·苇名十字斩"));
+    }
+
+    #[test]
+    fn dormant_json2_is_ignored_and_missing_json_starts_empty() {
+        let dir = temp_dir("dormant-json2");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "7100 Ichimonji\n5200 Nightjar\n").unwrap();
+        let dormant = dir.join("battle_instinct_keybinds.json2");
+        std::fs::write(
+            &dormant,
+            r#"{"version":3,"bindings":[{"uid":7100,"keys":["Interact","Attack"]}]}"#,
+        )
+        .unwrap();
+
+        let ui = UiBindings::load(&cfg).unwrap();
+        assert!(ui.entries.is_empty(), ".json2 must never be loaded automatically");
+        let json = UiBindings::path_for_cfg(&cfg);
+        assert!(json.is_file(), "a missing player JSON should still be created empty");
+        assert!(!std::fs::read_to_string(&json).unwrap().contains("\"uid\""));
+
+        // Once the player JSON exists, it is the only source; `.json2` stays dormant.
+        std::fs::write(
+            &json,
+            r#"{"version":3,"bindings":[{"uid":5200,"keys":["Block","Attack"]}]}"#,
+        )
+        .unwrap();
+        let second = UiBindings::load(&cfg).unwrap();
+        assert!(second.entries.contains_key(&5200));
+        assert!(!second.entries.contains_key(&7100));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn existing_json_is_reused_unchanged() {
+        let dir = temp_dir("reuse-json");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "7100 Ichimonji\n5200 Nightjar\n").unwrap();
+        std::fs::write(
+            UiBindings::path_for_cfg(&cfg),
+            r#"{"version":3,"bindings":[{"uid":7100,"keys":["Jump","Crouch"]}]}"#,
+        )
+        .unwrap();
+        let ui = UiBindings::load(&cfg).unwrap();
+        assert_eq!(ui.entries[&7100], vec![vec![KeyToken::Jump, KeyToken::Crouch]]);
+        assert!(!ui.entries.contains_key(&5200));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn disabled_uids_are_parsed_and_excluded_from_snapshot() {
-        let config = Config::from("7100 test ee\n5200 test el\n");
+        let config = Config::default();
         let ui = UiBindings::parse(
             r#"{
               "version": 2,
@@ -1038,15 +959,27 @@ mod tests {
         .unwrap();
         assert!(ui.disabled.contains(&7100));
         let snapshot = BindingSnapshot::from_config(Path::new("__missing_cfg__"), &config, &ui);
-        assert!(snapshot.current_entry(7100).is_none());
-        assert_eq!(snapshot.current_entry(5200).unwrap().source, BindingSource::UiOverride);
+        assert!(snapshot.entries_for_uid(7100).is_empty());
+        assert_eq!(snapshot.entries_for_uid(5200)[0].source, BindingSource::Json);
     }
 
     #[test]
     fn overwrite_removes_only_conflicting_scheme_and_keeps_other_schemes() {
         let dir = temp_dir("overwrite");
         let cfg = dir.join("battle_instinct.cfg");
-        std::fs::write(&cfg, "7100 test ee\n7100 test ↑l\n5200 test rl\n").unwrap();
+        std::fs::write(&cfg, "7100 Ichimonji\n5200 Nightjar\n").unwrap();
+        std::fs::write(
+            UiBindings::path_for_cfg(&cfg),
+            r#"{
+              "version": 3,
+              "bindings": [
+                {"uid":7100,"keys":["Interact","Interact"]},
+                {"uid":7100,"keys":["Up","Attack"]},
+                {"uid":5200,"keys":["Block","Attack"]}
+              ]
+            }"#,
+        )
+        .unwrap();
         let snapshot = BindingSnapshot::load(&cfg).unwrap();
         assert_eq!(snapshot.entries_for_uid(7100).len(), 2);
 
@@ -1078,22 +1011,48 @@ mod tests {
     }
 
     #[test]
-    fn ui_override_replaces_existing_uid_binding() {
-        let mut config = Config::from("7100 一字斩·二连 ee\n70500 手里剑 t-0s\n");
+    fn cfg_bind_lines_do_not_apply_when_json_exists() {
+        let dir = temp_dir("cfg-disabled");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "7100 Ichimonji: Double  ee\n70500 Lazulite Shuriken  t\n").unwrap();
+        std::fs::write(
+            UiBindings::path_for_cfg(&cfg),
+            r#"{"version":3,"bindings":[{"uid":5200,"keys":["Interact","Attack"]}]}"#,
+        )
+        .unwrap();
+
+        let config = load_effective_config(&cfg).unwrap();
+        assert_eq!(
+            config.art(ArtCombo::pair(ArtToken::Interact, ArtToken::Attack)),
+            Some(5200)
+        );
+        assert!(
+            config
+                .art(ArtCombo::pair(ArtToken::Interact, ArtToken::Interact))
+                .is_none()
+        );
+        assert_eq!(config.tool_on_t, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn json_bindings_apply_to_config() {
+        let mut config = Config::default();
         let mut ui = UiBindings::default();
         ui.entries
             .insert(7100, vec![vec![KeyToken::Interact, KeyToken::Attack]]);
         ui.entries.insert(70500, vec![vec![KeyToken::ProstheticSwitch]]);
         apply_to_config(&mut config, &ui).unwrap();
-        assert!(config.arts.iter().any(|(combo, uid)| *uid == 7100
-            && combo.first() == Some(ArtToken::Interact)
-            && combo.second() == Some(ArtToken::Attack)));
+        assert_eq!(
+            config.art(ArtCombo::pair(ArtToken::Interact, ArtToken::Attack)),
+            Some(7100)
+        );
         assert_eq!(config.tool_on_q, Some(70500));
     }
 
     #[test]
     fn three_key_art_scheme_applies_and_roundtrips_through_snapshot() {
-        let mut config = Config::from("7700 Sakura Dance rl\n");
+        let mut config = Config::default();
         let mut ui = UiBindings::default();
         ui.entries
             .insert(7700, vec![vec![KeyToken::Block, KeyToken::Attack, KeyToken::Interact]]);
@@ -1105,14 +1064,14 @@ mod tests {
 
         let snapshot = BindingSnapshot::from_config(Path::new("__missing_cfg__"), &config, &ui);
         assert_eq!(
-            snapshot.current_entry(7700).unwrap().keys,
+            snapshot.entries_for_uid(7700)[0].keys,
             vec![KeyToken::Block, KeyToken::Attack, KeyToken::Interact]
         );
     }
 
     #[test]
     fn multiple_art_schemes_are_applied_for_same_uid() {
-        let mut config = Config::from("7100 test ee\n");
+        let mut config = Config::default();
         let mut ui = UiBindings::default();
         ui.entries.insert(
             7100,
@@ -1131,7 +1090,7 @@ mod tests {
 
     #[test]
     fn three_key_prosthetic_scheme_applies_and_roundtrips_through_snapshot() {
-        let mut config = Config::from("75300 Sabimaru ↑rq\n");
+        let mut config = Config::default();
         let mut ui = UiBindings::default();
         ui.entries.insert(
             75300,
@@ -1149,17 +1108,14 @@ mod tests {
 
         let snapshot = BindingSnapshot::from_config(Path::new("__missing_cfg__"), &config, &ui);
         assert_eq!(
-            snapshot.current_entry(75300).unwrap().keys,
+            snapshot.entries_for_uid(75300)[0].keys,
             vec![KeyToken::Up, KeyToken::Block, KeyToken::ProstheticSwitch]
         );
     }
 
     #[test]
     fn multiple_prosthetic_schemes_are_applied_for_same_uid() {
-        let mut config = Config::from(
-            "70500 test t-0s
-",
-        );
+        let mut config = Config::default();
         let mut ui = UiBindings::default();
         ui.entries.insert(
             70500,
@@ -1200,7 +1156,7 @@ mod tests {
             Some(&vec![vec![KeyToken::Sprint, KeyToken::ProstheticUse]])
         );
 
-        let mut config = Config::from("5100 art jc\n70500 tool st\n");
+        let mut config = Config::default();
         apply_to_config(&mut config, &ui).unwrap();
         assert_eq!(config.art(ArtCombo::pair(ArtToken::Jump, ArtToken::Crouch)), Some(5100));
         assert_eq!(
@@ -1229,13 +1185,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_lock_override_roundtrips_and_cfg_value_is_inherited() {
+    fn tool_lock_override_roundtrips_and_defaults_to_one_second() {
         let dir = temp_dir("tool-lock");
         let cfg = dir.join("battle_instinct.cfg");
-        std::fs::write(&cfg, "71200 test ↑q-0.5s\n").unwrap();
+        std::fs::write(&cfg, "71200 Long Spark\n").unwrap();
 
         let snapshot = BindingSnapshot::load(&cfg).unwrap();
-        assert_eq!(snapshot.tool_lock_ms_for(71200), 500);
+        assert_eq!(snapshot.tool_lock_ms_for(71200), 1000);
         assert!(!snapshot.has_tool_lock_override(71200));
 
         save_ui_schemes(
@@ -1261,23 +1217,21 @@ mod tests {
     }
 
     #[test]
-    fn tool_lock_without_json_override_falls_back_to_cfg_or_one_second() {
-        let dir = temp_dir("tool-lock-fallback");
-        let cfg = dir.join("battle_instinct.cfg");
-        std::fs::write(&cfg, "71200 test ↑q-0.5s\n71300 other t\n").unwrap();
-        let config = Config::open(&cfg).unwrap();
-        let ui = UiBindings::default();
-        let snapshot = BindingSnapshot::from_config(&cfg, &config, &ui);
-        assert_eq!(snapshot.tool_lock_ms_for(71200), 500);
-        assert_eq!(snapshot.tool_lock_ms_for(71300), 1000);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn reset_disables_cfg_and_ui_binding_for_uid() {
+    fn reset_disables_json_binding_for_uid() {
         let dir = temp_dir("reset");
         let cfg = dir.join("battle_instinct.cfg");
-        std::fs::write(&cfg, "7100 test ee\n5200 test ↑l\n").unwrap();
+        std::fs::write(&cfg, "7100 Ichimonji\n5200 Nightjar\n").unwrap();
+        std::fs::write(
+            UiBindings::path_for_cfg(&cfg),
+            r#"{
+              "version": 3,
+              "bindings": [
+                {"uid":7100,"keys":["Interact","Interact"]},
+                {"uid":5200,"keys":["Block","Attack"]}
+              ]
+            }"#,
+        )
+        .unwrap();
         let snapshot = BindingSnapshot::load(&cfg).unwrap();
         save_ui_schemes(
             &cfg,
@@ -1293,7 +1247,7 @@ mod tests {
         assert!(ui.disabled.contains(&7100));
         assert!(!ui.entries.contains_key(&7100));
         let reloaded = BindingSnapshot::load(&cfg).unwrap();
-        assert!(reloaded.current_entry(7100).is_none());
+        assert!(reloaded.entries_for_uid(7100).is_empty());
 
         let mut effective = Config::open(&cfg).unwrap();
         apply_to_config(&mut effective, &ui).unwrap();

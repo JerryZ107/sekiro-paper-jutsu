@@ -151,7 +151,6 @@ the directory structure preserved:
 dinput8.dll
 version.dll                   <- automatic startup param patcher
 battle_instinct.cfg
-battle_instinct_keybinds.json
 dinput8_modengine.dll         <- ModEngine's dinput8.dll, renamed
 modengine.ini                 <- modOverrideDirectory="\mods"
 mods\param\gameparam\gameparam.parambnd.dcx
@@ -168,7 +167,7 @@ no manual script is required.
 
 ## Release shape (full bundle)
 
-Release = `dinput8.dll` + `version.dll` + `battle_instinct.cfg` + keybind JSON +
+Release = `dinput8.dll` + `version.dll` + `battle_instinct.cfg` +
 `dinput8_modengine.dll` + `modengine.ini` + `mods\param\gameparam\gameparam.parambnd.dcx`.
 
 `version.dll` embeds `tools/patch_paper_params.ps1` at compile time and invokes it through hidden

@@ -332,25 +332,3 @@ pub fn combo_action_mask(combo: ArtCombo) -> u64 {
         })
         .fold(0, |mask, bit| mask | bit)
 }
-
-impl CombatArtState {
-    /// Equip `desired_art` immediately, following the vanilla fallback chain if
-    /// the current save does not own the upgraded art.
-    pub fn equip_no_delay(&mut self, desired_art: UID) -> bool {
-        let mut desired_art = desired_art;
-        loop {
-            if combat_art_slot_matches(desired_art) {
-                self.cur_art = Some(desired_art);
-                return true;
-            }
-            if set_combat_art(desired_art) {
-                self.cur_art = Some(desired_art);
-                return true;
-            }
-            desired_art = match art_fallback(desired_art) {
-                Some(fallback) => fallback,
-                None => return false,
-            };
-        }
-    }
-}

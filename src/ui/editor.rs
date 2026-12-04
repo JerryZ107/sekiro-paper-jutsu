@@ -337,8 +337,7 @@ impl Editor {
 
     pub fn source_label(&self) -> &'static str {
         match self.source {
-            BindingSource::Cfg => i18n::source_label(BindingSource::Cfg),
-            BindingSource::UiOverride => i18n::source_label(BindingSource::UiOverride),
+            BindingSource::Json => i18n::source_label(BindingSource::Json),
             BindingSource::None => i18n::source_label(BindingSource::None),
         }
     }
@@ -933,7 +932,7 @@ mod tests {
                 .map(|keys| BindingEntry {
                     uid,
                     keys,
-                    source: BindingSource::Cfg,
+                    source: BindingSource::Json,
                 })
                 .collect(),
             names,
@@ -951,10 +950,10 @@ mod tests {
     }
 
     #[test]
-    fn editor_prefills_existing_cfg_binding() {
+    fn editor_prefills_existing_json_binding() {
         let e = editor(7100, vec![KeyToken::Interact, KeyToken::Attack]);
         assert_eq!(e.slots(), &[Some(KeyToken::Interact), Some(KeyToken::Attack)]);
-        assert_eq!(e.source, BindingSource::Cfg);
+        assert_eq!(e.source, BindingSource::Json);
         assert_eq!(e.selected_index, 0);
     }
 
@@ -1194,7 +1193,7 @@ mod tests {
         e.snapshot.entries.push(BindingEntry {
             uid: 5200,
             keys: vec![KeyToken::Block, KeyToken::Attack],
-            source: BindingSource::Cfg,
+            source: BindingSource::Json,
         });
         e.click_slot(0);
         e.click_key(KeyToken::Block);

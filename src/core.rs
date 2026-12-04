@@ -153,7 +153,7 @@ impl Mod {
 
         let mut config = self.base_config.clone();
         filter_config_by_availability(&mut config);
-        let arts = config.arts.len() + config.instant_arts.len();
+        let arts = config.arts.len();
         let tools = config.tools.len()
             + config.tools3.len()
             + usize::from(config.tool_on_t.is_some())
@@ -190,75 +190,6 @@ impl Mod {
         self.prosthetic.tools_inited = false;
         self.pretend_w_release_after_frame = false;
         self.pretend_w_mask_after = 0;
-    }
-
-    fn instant_art_candidate(&self, frame: ActionFrame) -> Option<(ArtCombo, UID)> {
-        const DIRECTIONS: [ArtToken; 4] = [ArtToken::Up, ArtToken::Right, ArtToken::Down, ArtToken::Left];
-        let mut candidates = [ArtCombo::empty(); 16];
-        let mut count = 0usize;
-        let mut push = |combo: ArtCombo| {
-            if count < candidates.len() {
-                candidates[count] = combo;
-                count += 1;
-            }
-        };
-
-        if frame.held(ArtToken::Block) {
-            for direction in DIRECTIONS {
-                if frame.pressed(direction) {
-                    push(ArtCombo::pair(ArtToken::Block, direction));
-                }
-            }
-        }
-        if frame.pressed(ArtToken::Attack) {
-            for direction in DIRECTIONS {
-                if frame.held(direction) {
-                    push(ArtCombo::pair(direction, ArtToken::Attack));
-                }
-            }
-            if frame.held(ArtToken::Interact) {
-                push(ArtCombo::pair(ArtToken::Interact, ArtToken::Attack));
-            }
-            if frame.held(ArtToken::Grapple) {
-                push(ArtCombo::pair(ArtToken::Grapple, ArtToken::Attack));
-            }
-        }
-        if frame.held(ArtToken::Attack) {
-            for direction in DIRECTIONS {
-                if frame.pressed(direction) {
-                    push(ArtCombo::pair(ArtToken::Attack, direction));
-                }
-            }
-        }
-
-        candidates[..count]
-            .iter()
-            .find_map(|combo| self.config.instant_arts.get(combo).copied().map(|uid| (*combo, uid)))
-    }
-
-    /// Instant arts (cfg name contains 瞬发 / instant): fire same-frame B+A, no combo settle.
-    fn try_instant_combat_art(&mut self, frame: ActionFrame) -> Option<UID> {
-        if !self.combat_art.swapout_countdown.is_done() || self.combat_art.fire_busy() {
-            return None;
-        }
-
-        // Every instant-art matcher needs either an attack edge or a direction
-        // edge. Skipping the scan when neither exists keeps this hot path cheap.
-        if !frame.pressed(ArtToken::Attack) && !frame.pressed_direction() {
-            return None;
-        }
-
-        let (combo, uid) = self.instant_art_candidate(frame)?;
-        if self.combat_art.equip_no_delay(uid) {
-            log::debug!("ART_INSTANT uid={} combo={:?}", uid, combo);
-            self.combat_art.clear_fire();
-            self.combat_art.clear_queued();
-            self.combat_art.combo.clear();
-            self.combat_art.injected_blocks = 1;
-            self.combat_art.swapout_countdown = Countdown::new(self.combat_art.cur_art.swapout_cooldown());
-            return Some(uid);
-        }
-        None
     }
 
     /// Release a synthetic W that was injected on the previous game tick.
@@ -352,7 +283,7 @@ impl Mod {
             }
         }
         self.refresh_available_bindings(false);
-        let has_available_arts = !self.config.arts.is_empty() || !self.config.instant_arts.is_empty();
+        let has_available_arts = !self.config.arts.is_empty();
 
         self.emblem.tick();
         self.flow.tick();
@@ -424,8 +355,8 @@ impl Mod {
         let blocked_just_now = self.action_frame.pressed(ArtToken::Block);
         let used_tool_just_now = self.action_frame.use_prosthetic_pressed();
 
-        // Only guard presses start the experimental pre-turn. Attack, arts,
-        // prosthetic and instant-art paths are deliberately left untouched.
+        // Only guard presses start the experimental pre-turn. Attack, arts and
+        // prosthetic paths are deliberately left untouched.
         let mut preturn_reason: Option<&'static str> = None;
         if blocked_just_now && self.preturn_enabled {
             preturn_reason = Some("block_press");
@@ -447,7 +378,7 @@ impl Mod {
         if has_available_arts {
             self.combat_art
                 .combo
-                .tick_frame_with(&self.action_frame, |combo| self.config.art_or_instant(combo).is_some());
+                .tick_frame_with(&self.action_frame, |combo| self.config.art(combo).is_some());
         } else {
             self.combat_art.combo.clear();
         }
@@ -460,8 +391,6 @@ impl Mod {
             self.combat_art.suppress_late_rl_skill = true;
             log::debug!("ART_RL_LATE reject — suppress B+A until block released");
         }
-        let instant_art_fired = self.try_instant_combat_art(self.action_frame).is_some();
-
         /***** end sustained fire early on external jump/dodge or last token release *****/
         let combo_owns_jump = self.combat_art.combo_suppress_mask & JUMP != 0;
         let combo_owns_sprint = self.combat_art.combo_suppress_mask & SPRINT != 0;
@@ -511,7 +440,7 @@ impl Mod {
         let completed_combo = self.combat_art.combo.take_completed();
         let desired_art = if let Some(combo) = completed_combo {
             // Two or three consecutive tokens matched (e.g. r↑, ↑e, ee, rl, or a triple).
-            if let (Some(uid), Some(hold)) = (self.config.art_or_instant(combo), combo.last()) {
+            if let (Some(uid), Some(hold)) = (self.config.art(combo), combo.last()) {
                 self.combat_art.combo.clear();
                 let is_rl = combo.is_rl();
                 if self.combat_art.fire_busy() && !is_rl {
@@ -679,10 +608,6 @@ impl Mod {
         if has_available_arts && blocking && attacking {
             action::strip_input(input_handler, VANILLA_ART_INPUT);
         }
-        if instant_art_fired {
-            action::or_input(input_handler, VANILLA_ART_INPUT);
-        }
-
         if self.combat_art.suppress_late_rl_skill && !blocking {
             self.combat_art.suppress_late_rl_skill = false;
         }
@@ -778,7 +703,6 @@ impl Mod {
 fn collect_availability_uids(config: &Config) -> Vec<UID> {
     let mut uids: Vec<UID> = Vec::new();
     uids.extend(config.arts.values().copied());
-    uids.extend(config.instant_arts.values().copied());
     uids.extend(config.tools.values().copied());
     uids.extend(config.tools3.values().copied());
     uids.extend(config.tool_on_t);
@@ -844,12 +768,6 @@ where
         .filter_map(|(combo, uid)| resolve_available_art_with(uid, &mut available).map(|uid| (combo, uid)))
         .collect();
 
-    let instant_arts = std::mem::take(&mut config.instant_arts);
-    config.instant_arts = instant_arts
-        .into_iter()
-        .filter_map(|(combo, uid)| resolve_available_art_with(uid, &mut available).map(|uid| (combo, uid)))
-        .collect();
-
     config.tools.retain(|_, uid| available(*uid));
     config.tools3.retain(|_, uid| available(*uid));
     if config.tool_on_t.is_some_and(|uid| !available(uid)) {
@@ -902,7 +820,6 @@ mod availability_tests {
     use super::*;
     use crate::action::DODGE;
     use crate::config::{ToolCombo, ToolCombo3, ToolFirst};
-    use crate::features::combat_art::SAKURA_DANCE;
 
     #[test]
     fn unavailable_arts_and_tools_are_filtered_and_arts_fall_back() {
@@ -916,19 +833,17 @@ mod availability_tests {
 
         config.arts.insert(fallback_combo, ICHIMONJI_DOUBLE);
         config.arts.insert(missing_combo, PRAYING_STRIKES_EXORCISM);
-        config.instant_arts.insert(ArtCombo::empty(), SAKURA_DANCE);
         config.tools.insert(tool_combo, 78300);
         config.tool_on_t = Some(70500);
         config.tool_on_q = Some(70400);
         config.tool_multi_lock_secs.insert(78300, 0.5);
         config.tool_multi_lock_secs.insert(70500, 0.5);
 
-        let available = [ICHIMONJI, SAKURA_DANCE, 78300, 70400];
+        let available = [ICHIMONJI, 78300, 70400];
         filter_config_by_availability_with(&mut config, |uid| available.contains(&uid));
 
         assert_eq!(config.arts.get(&fallback_combo), Some(&ICHIMONJI));
         assert!(!config.arts.contains_key(&missing_combo));
-        assert_eq!(config.instant_arts.get(&ArtCombo::empty()), Some(&SAKURA_DANCE));
         assert_eq!(config.tools.get(&tool_combo), Some(&78300));
         assert_eq!(config.tool_on_t, None);
         assert_eq!(config.tool_on_q, Some(70400));
@@ -952,7 +867,6 @@ mod availability_tests {
         let mut config = Config::default();
         let combo = ArtCombo::pair(ArtToken::Block, ArtToken::Attack);
         config.arts.insert(combo, 7100);
-        config.instant_arts.insert(ArtCombo::empty(), 5500);
         config.tools.insert(
             ToolCombo {
                 first: ToolFirst::Interact,
@@ -966,7 +880,7 @@ mod availability_tests {
         let uids = collect_availability_uids(&config);
         assert!(uids.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(uids.iter().filter(|&&uid| uid == 70500).count(), 1);
-        assert_eq!(uids, vec![5500, 7100, 70500, 78300]);
+        assert_eq!(uids, vec![7100, 70500, 78300]);
     }
 
     #[test]

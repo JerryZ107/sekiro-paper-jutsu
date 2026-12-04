@@ -58,15 +58,6 @@ impl ArtCombo {
         }
     }
 
-    /// Build a two- or three-token combo from an ordered key sequence.
-    pub fn from_tokens(tokens: &[ArtToken]) -> Option<ArtCombo> {
-        match tokens {
-            [first, second] => Some(ArtCombo::pair(*first, *second)),
-            [first, second, third] => Some(ArtCombo::triple(*first, *second, *third)),
-            _ => None,
-        }
-    }
-
     pub fn first(self) -> Option<ArtToken> {
         self.first
     }
@@ -257,11 +248,6 @@ impl ActionFrame {
     #[inline(always)]
     pub fn held_mask(self) -> u16 {
         self.held
-    }
-
-    #[inline(always)]
-    pub fn pressed_direction(self) -> bool {
-        self.pressed & (ArtToken::Up.bit() | ArtToken::Right.bit() | ArtToken::Down.bit() | ArtToken::Left.bit()) != 0
     }
 
     #[cfg(test)]
