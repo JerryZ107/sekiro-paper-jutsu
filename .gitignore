@@ -7,8 +7,8 @@
 !/dist/zh/**
 !/dist/en/
 !/dist/en/**
-# Player keybind saves are never shipped in release packages.
-/dist/*/battle_instinct_keybinds.json
+# The default keybind preset ships as battle_instinct_keybinds.json; player edits
+# of that file are just the same file in their game folder (not in this repo).
 /.cursor/
 # Local reverse-engineering references and extracted data, not part of the MOD
 /Smithbox/

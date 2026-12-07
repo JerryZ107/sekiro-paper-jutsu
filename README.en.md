@@ -14,7 +14,7 @@ A personal fork of [dec32/sekiro-battle-instinct](https://github.com/dec32/sekir
 
 Combat arts can now be freely rebound. Go to **Skills → Combat Arts**, highlight a combat art, and press `F` to open the keybinding editor.
 
-Binds live in `battle_instinct_keybinds.json` at the game root. If it is missing, the MOD creates an empty JSON for you to configure in-game; afterwards your JSON is always reused. The release ships no keybind preset and never imports one automatically; if you keep your own configured file, rename it to `battle_instinct_keybinds.json` when you want to use it. `battle_instinct.cfg` now only supplies names and parameters, never combo binds.
+Binds live in `battle_instinct_keybinds.json` at the game root. The release ships a default preset; **do not let an update overwrite that file if you customised your keys**. The in-game editor can create / rename / delete / apply multiple keybind saves: each save is one `battle_instinct_keybinds*.json` file at the game root, and `battle_instinct_keybinds.current` points at the active one. If the JSON is missing, the MOD creates an empty one. `battle_instinct.cfg` only supplies names and parameters, never combo binds.
 
 ![Combat-art keybinding editor](moves_en.jpg)
 

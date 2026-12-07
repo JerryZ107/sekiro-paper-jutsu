@@ -14,7 +14,7 @@
 
 流派招式现可自由设置键位。在「技能 → 流派招式」中选中对应技能，按 `F` 即可进入设置页面。
 
-键位保存在游戏根目录的 `battle_instinct_keybinds.json`。若该文件不存在，MOD 会新建一个空 JSON，请在游戏内编辑器里自行配置；之后一直使用玩家自己的 JSON。发布包不自带任何键位预设；如果你自己保留了配好的键位文件，需要时手动改名为 `battle_instinct_keybinds.json` 即可。`battle_instinct.cfg` 只保留名称与参数，不再读取搓招键位。
+键位保存在游戏根目录的 `battle_instinct_keybinds.json`。发布包自带一份默认键位；**如果自己改过键位，解压更新时不要覆盖这个文件**。键位编辑器里可以新建/重命名/删除/应用多个键位存档，每个存档是游戏根目录下的一份 `battle_instinct_keybinds*.json`，由 `battle_instinct_keybinds.current` 指针决定当前用哪份；若 JSON 不存在，MOD 会新建一个空 JSON。`battle_instinct.cfg` 只保留名称与参数，不读取搓招键位。
 
 ![流派招式键位设置](moves.jpg)
 
