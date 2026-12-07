@@ -9,7 +9,7 @@ use crate::{
     action::{ATTACK, BLOCK, CROUCH, DODGE, GRAPPLE, INTERACT, JUMP, SPRINT},
     frame::Frames,
     game::{self, COMBAT_ART_SLOT, ID, ItemID, UID},
-    input::{ArtCombo, ArtComboWindow, ArtToken},
+    input::{ArtCombo, ArtToken, ComboWindow},
 };
 
 // Combat-art injection timing (frames at 60 fps; Frames/actual conversion is
@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn queued_fire_waits_for_release_then_flushes_after_delay() {
-        let mut state = CombatArtState::new(Frames::standard(18));
+        let mut state = CombatArtState::new(Frames::standard(18), Frames::standard(18));
         state.queued_art = Some((SAKURA_DANCE, ArtToken::Attack));
         state.queue_flush_left = 2;
         state.queue_flush_skip_tick = true;
@@ -174,7 +174,7 @@ mod tests {
 
 /// All combat-art-specific state that used to be scattered across `Mod`.
 pub struct CombatArtState {
-    pub combo: ArtComboWindow,
+    pub combo: ComboWindow,
     pub cur_art: Option<UID>,
     pub swapout_countdown: Countdown,
     pub attack_delay: u8,
@@ -202,9 +202,9 @@ pub struct CombatArtState {
 }
 
 impl CombatArtState {
-    pub fn new(rl_combo_max_age: Frames) -> Self {
+    pub fn new(rl_combo_max_age: Frames, tool_combo_max_age: Frames) -> Self {
         Self {
-            combo: ArtComboWindow::new(rl_combo_max_age),
+            combo: ComboWindow::new(rl_combo_max_age, tool_combo_max_age),
             cur_art: None,
             swapout_countdown: Countdown::zero(),
             attack_delay: 0,
@@ -328,7 +328,13 @@ pub fn combo_action_mask(combo: ArtCombo) -> u64 {
             ArtToken::Jump => JUMP,
             ArtToken::Sprint => SPRINT | DODGE,
             ArtToken::Crouch => CROUCH,
-            ArtToken::Up | ArtToken::Right | ArtToken::Down | ArtToken::Left => 0,
+            ArtToken::Up
+            | ArtToken::Right
+            | ArtToken::Down
+            | ArtToken::Left
+            // Prosthetic tokens never appear in a combat-art combo.
+            | ArtToken::ProstheticSwitch
+            | ArtToken::ProstheticUse => 0,
         })
         .fold(0, |mask, bit| mask | bit)
 }

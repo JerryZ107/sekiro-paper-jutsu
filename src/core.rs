@@ -4,7 +4,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use crate::{
     action::{self, ATTACK, BLOCK, CROUCH, GRAPPLE, INTERACT, JUMP, SPRINT, USE_PROSTHETIC, VANILLA_ART_INPUT},
     bindings,
-    config::{Config, ToolTail},
+    config::{Config, Release, ToolTail},
     device::{Gamepad, KeyHoldTracker, install_physical_w_tracker, is_key_down, is_physical_w_down, physical_w_ready},
     features::{
         combat_art::{
@@ -16,7 +16,7 @@ use crate::{
         emblem_cap::Emblem,
         flow::Flow,
         paper_guard,
-        prosthetic::ProstheticState,
+        prosthetic::{self, ProstheticState},
     },
     game::{self, ID, UID},
     input::{ActionFrame, ArtCombo, ArtToken, DirectionBuffer},
@@ -95,9 +95,9 @@ impl Mod {
         let emblem = Emblem::from_text(&cfg_text);
         let flow = Flow::from_text(&cfg_text);
         paper_guard::init_from_text(&cfg_text);
-        let combat_art = CombatArtState::new(config.rl_window());
+        let combat_art = CombatArtState::new(config.rl_window(), config.tool_window());
         install_physical_w_tracker();
-        let modification = Mod {
+        let mut modification = Mod {
             cfg_path: cfg_path.clone(),
             config,
             base_config,
@@ -125,7 +125,15 @@ impl Mod {
             pretend_w_release_after_frame: false,
             pretend_w_mask_after: 0,
         };
+        modification.refresh_combo_masks();
         Ok(modification)
+    }
+
+    /// Rebuild the matcher's pending masks from the effective binding table.
+    /// Cheap (one 4096-slot pass) and only needed when bindings change.
+    fn refresh_combo_masks(&mut self) {
+        let (prefix1, prefix2) = self.config.combos.prefix_masks();
+        self.combat_art.combo.set_prefix_masks(prefix1, prefix2);
     }
 
     fn refresh_available_bindings(&mut self, force: bool) {
@@ -153,13 +161,9 @@ impl Mod {
 
         let mut config = self.base_config.clone();
         filter_config_by_availability(&mut config);
-        let arts = config.arts.len();
-        let tools = config.tools.len()
-            + config.tools3.len()
-            + usize::from(config.tool_on_t.is_some())
-            + usize::from(config.tool_on_q.is_some());
-        log::warn!("keybinds: available filter arts={arts} tools={tools}");
+        log::warn!("keybinds: available filter bindings={}", config.combos.len());
         self.config = config;
+        self.refresh_combo_masks();
         self.reset_binding_runtime_state();
     }
 
@@ -178,10 +182,6 @@ impl Mod {
         self.disable_block = false;
         self.combat_art.pending_rl_attack = false;
         self.combat_art.suppress_late_rl_skill = false;
-        self.prosthetic.tool_first = None;
-        self.prosthetic.tool_first_age = 0;
-        self.prosthetic.tool_middle = None;
-        self.prosthetic.tool_middle_age = 0;
         self.prosthetic.hold_tool_tail = None;
         self.prosthetic.tool_min_use = 0;
         self.prosthetic.cur_tool = None;
@@ -283,7 +283,7 @@ impl Mod {
             }
         }
         self.refresh_available_bindings(false);
-        let has_available_arts = !self.config.arts.is_empty();
+        let has_bindings = !self.config.combos.is_empty();
 
         self.emblem.tick();
         self.flow.tick();
@@ -362,30 +362,58 @@ impl Mod {
             preturn_reason = Some("block_press");
         }
 
-        /***** prosthetic: normal token + tail, or bare t → equip + hold-inject USE *****/
+        /***** prosthetic: init and per-frame side effects only *****/
         if !self.prosthetic.tools_inited {
             self.prosthetic.tools_inited = true;
             if self.config.tool_on_t.is_some() {
                 self.prosthetic.return_to_default_tool(&self.config);
             }
         }
-        let tool_armed_via_art_tail =
-            self.prosthetic
-                .handle_prosthetic_input(&self.config, input_handler, &self.action_frame);
 
-        /***** update combat-art token buffer (normal action tokens + directions) *****/
-        // Logical action bits keep in-game remaps and gamepad bindings working.
-        if has_available_arts {
-            self.combat_art
-                .combo
-                .tick_frame_with(&self.action_frame, |combo| self.config.art(combo).is_some());
+        /***** unified combo match: 3 -> 2 -> 1, first complete wins *****/
+        // One buffer serves combat arts and prosthetics: the binding table alone
+        // decides what a sequence releases, so the longest contiguous suffix is
+        // matched without any per-system priority.
+        self.combat_art.combo.begin_frame(self.action_frame.held_mask());
+        let mut matched_key: Option<u16> = None;
+        if has_bindings {
+            let config = &self.config;
+            for token in ArtToken::ALL {
+                if !self.action_frame.pressed(token) {
+                    continue;
+                }
+                // A prosthetic in its multi-hit lock refreshes on its own tail
+                // (or q/t) instead of starting a new sequence.
+                if self.prosthetic.intercept_lock_press(token, config) {
+                    continue;
+                }
+                if let Some(key) = self.combat_art.combo.push_and_match(token, |key| config.kind(key)) {
+                    matched_key = Some(key);
+                    break;
+                }
+            }
         } else {
             self.combat_art.combo.clear();
         }
-        // Tool took this r/l/e/f completion — do not also fire a combat art on the same keys.
-        if tool_armed_via_art_tail {
-            self.combat_art.combo.clear();
+        let mut completed_art: Option<(UID, ArtCombo)> = None;
+        if let Some(key) = matched_key {
+            match self.config.resolve(key) {
+                Some(Release::Art(uid)) => completed_art = Some((uid, ArtCombo::from_packed(key))),
+                Some(Release::Tool(uid)) => {
+                    if let Some(tail) = prosthetic::tool_tail_of_key(key) {
+                        if !self.prosthetic.arm_tool(uid, tail, &self.config) {
+                            log::debug!("TOOL_ARM_FAIL uid={uid} tail={tail:?}");
+                        }
+                    }
+                }
+                None => {}
+            }
         }
+
+        /***** prosthetic per-frame side effects (q/t swallow, hold, lock, return) *****/
+        self.prosthetic
+            .tick_frame(input_handler, &self.action_frame, &self.config);
+
         let late_rl_rejected = self.combat_art.combo.take_late_rl_rejected();
         if late_rl_rejected {
             self.combat_art.suppress_late_rl_skill = true;
@@ -437,10 +465,9 @@ impl Mod {
             self.combat_art.swapout_countdown.count_on(!attacking);
         }
 
-        let completed_combo = self.combat_art.combo.take_completed();
-        let desired_art = if let Some(combo) = completed_combo {
-            // Two or three consecutive tokens matched (e.g. r↑, ↑e, ee, rl, or a triple).
-            if let (Some(uid), Some(hold)) = (self.config.art(combo), combo.last()) {
+        let desired_art = if let Some((uid, combo)) = completed_art {
+            // Longest contiguous suffix matched (e.g. r↑, ↑e, ee, rl, or a triple).
+            if let Some(hold) = combo.last() {
                 self.combat_art.combo.clear();
                 let is_rl = combo.is_rl();
                 if self.combat_art.fire_busy() && !is_rl {
@@ -496,18 +523,9 @@ impl Mod {
             None
         };
 
-        // Bare right-click (r) → default ∅ if configured; skip when `r` is first half of a combo.
-        let desired_art = desired_art.or_else(|| {
-            if !blocked_just_now || !self.combat_art.swapout_countdown.is_done() || performed_block_free_art_just_now {
-                return None;
-            }
-            if self.combat_art.combo.awaiting_second() {
-                None
-            } else {
-                self.combat_art.combo.clear();
-                self.config.art(ArtCombo::empty())
-            }
-        });
+        // The old "bare `r` → default ∅ art" fallback is gone: the cfg no longer
+        // carries keybinds and the JSON editor only allows 2–3 key schemes, so
+        // an empty-combo entry could never be bound. A lone `r` now only guards.
 
         // if combat art switching happens too quick after performing certain combat arts
         // animation of other unrelated combat arts can be triggered
@@ -602,10 +620,10 @@ impl Mod {
         // Real keyboard B+A must never reach the skill slot; only mod-injected B+A (below) may
         // activate arts. While waiting for the next key of block-first combos, also strip
         // stray ATTACK so held-l + new block cannot vanilla-fire before the combo completes.
-        if has_available_arts && self.combat_art.combo.awaiting_block_combo() && blocking {
+        if has_bindings && self.combat_art.combo.awaiting_block_combo() && blocking {
             action::strip_input(input_handler, ATTACK);
         }
-        if has_available_arts && blocking && attacking {
+        if has_bindings && blocking && attacking {
             action::strip_input(input_handler, VANILLA_ART_INPUT);
         }
         if self.combat_art.suppress_late_rl_skill && !blocking {
@@ -701,10 +719,7 @@ impl Mod {
 }
 
 fn collect_availability_uids(config: &Config) -> Vec<UID> {
-    let mut uids: Vec<UID> = Vec::new();
-    uids.extend(config.arts.values().copied());
-    uids.extend(config.tools.values().copied());
-    uids.extend(config.tools3.values().copied());
+    let mut uids: Vec<UID> = config.combos.values().map(Release::uid).collect();
     uids.extend(config.tool_on_t);
     uids.extend(config.tool_on_q);
     uids.sort_unstable();
@@ -762,14 +777,19 @@ fn filter_config_by_availability_with<F>(config: &mut Config, mut available: F)
 where
     F: FnMut(UID) -> bool,
 {
-    let arts = std::mem::take(&mut config.arts);
-    config.arts = arts
-        .into_iter()
-        .filter_map(|(combo, uid)| resolve_available_art_with(uid, &mut available).map(|uid| (combo, uid)))
-        .collect();
+    // Combat arts fall back to their base version when the upgraded one is not
+    // owned; prosthetic tools have no fallback chain.
+    let previous = std::mem::take(&mut config.combos);
+    for (key, release) in previous.iter() {
+        let resolved = match release {
+            Release::Art(uid) => resolve_available_art_with(uid, &mut available).map(Release::Art),
+            Release::Tool(uid) => available(uid).then_some(Release::Tool(uid)),
+        };
+        if let Some(resolved) = resolved {
+            config.combos.insert(key, resolved);
+        }
+    }
 
-    config.tools.retain(|_, uid| available(*uid));
-    config.tools3.retain(|_, uid| available(*uid));
     if config.tool_on_t.is_some_and(|uid| !available(uid)) {
         config.tool_on_t = None;
     }
@@ -819,21 +839,22 @@ fn parse_cfg_bool(raw: &str) -> bool {
 mod availability_tests {
     use super::*;
     use crate::action::DODGE;
-    use crate::config::{ToolCombo, ToolCombo3, ToolFirst};
+    use crate::input::pack_tokens;
+
+    fn key(tokens: &[ArtToken]) -> u16 {
+        pack_tokens(tokens)
+    }
 
     #[test]
     fn unavailable_arts_and_tools_are_filtered_and_arts_fall_back() {
         let mut config = Config::default();
-        let fallback_combo = ArtCombo::pair(ArtToken::Block, ArtToken::Attack);
-        let missing_combo = ArtCombo::pair(ArtToken::Interact, ArtToken::Attack);
-        let tool_combo = ToolCombo {
-            first: ToolFirst::Up,
-            tail: ToolTail::Use,
-        };
+        let fallback_combo = key(&[ArtToken::Block, ArtToken::Attack]);
+        let missing_combo = key(&[ArtToken::Interact, ArtToken::Attack]);
+        let tool_combo = key(&[ArtToken::Up, ArtToken::ProstheticUse]);
 
-        config.arts.insert(fallback_combo, ICHIMONJI_DOUBLE);
-        config.arts.insert(missing_combo, PRAYING_STRIKES_EXORCISM);
-        config.tools.insert(tool_combo, 78300);
+        config.bind(fallback_combo, Release::Art(ICHIMONJI_DOUBLE));
+        config.bind(missing_combo, Release::Art(PRAYING_STRIKES_EXORCISM));
+        config.bind(tool_combo, Release::Tool(78300));
         config.tool_on_t = Some(70500);
         config.tool_on_q = Some(70400);
         config.tool_multi_lock_secs.insert(78300, 0.5);
@@ -842,9 +863,9 @@ mod availability_tests {
         let available = [ICHIMONJI, 78300, 70400];
         filter_config_by_availability_with(&mut config, |uid| available.contains(&uid));
 
-        assert_eq!(config.arts.get(&fallback_combo), Some(&ICHIMONJI));
-        assert!(!config.arts.contains_key(&missing_combo));
-        assert_eq!(config.tools.get(&tool_combo), Some(&78300));
+        assert_eq!(config.resolve(fallback_combo), Some(Release::Art(ICHIMONJI)));
+        assert_eq!(config.resolve(missing_combo), None);
+        assert_eq!(config.resolve(tool_combo), Some(Release::Tool(78300)));
         assert_eq!(config.tool_on_t, None);
         assert_eq!(config.tool_on_q, Some(70400));
         assert_eq!(config.tool_multi_lock_secs.len(), 1);
@@ -854,25 +875,21 @@ mod availability_tests {
     #[test]
     fn available_upgraded_art_keeps_upgraded_uid() {
         let mut config = Config::default();
-        let combo = ArtCombo::pair(ArtToken::Block, ArtToken::Attack);
-        config.arts.insert(combo, ICHIMONJI_DOUBLE);
+        let combo = key(&[ArtToken::Block, ArtToken::Attack]);
+        config.bind(combo, Release::Art(ICHIMONJI_DOUBLE));
 
         filter_config_by_availability_with(&mut config, |uid| uid == ICHIMONJI_DOUBLE || uid == ICHIMONJI);
 
-        assert_eq!(config.arts.get(&combo), Some(&ICHIMONJI_DOUBLE));
+        assert_eq!(config.resolve(combo), Some(Release::Art(ICHIMONJI_DOUBLE)));
     }
 
     #[test]
     fn availability_uid_cache_is_sorted_and_deduplicated() {
         let mut config = Config::default();
-        let combo = ArtCombo::pair(ArtToken::Block, ArtToken::Attack);
-        config.arts.insert(combo, 7100);
-        config.tools.insert(
-            ToolCombo {
-                first: ToolFirst::Interact,
-                tail: ToolTail::Use,
-            },
-            78300,
+        config.bind(key(&[ArtToken::Block, ArtToken::Attack]), Release::Art(7100));
+        config.bind(
+            key(&[ArtToken::Interact, ArtToken::ProstheticUse]),
+            Release::Tool(78300),
         );
         config.tool_on_t = Some(70500);
         config.tool_on_q = Some(70500);
@@ -886,16 +903,12 @@ mod availability_tests {
     #[test]
     fn three_key_tool_availability_is_filtered_and_collected() {
         let mut config = Config::default();
-        let combo = ToolCombo3 {
-            first: ToolFirst::Up,
-            middle: ToolFirst::Right,
-            tail: ToolTail::Use,
-        };
-        config.tools3.insert(combo, 75300);
+        let combo = key(&[ArtToken::Up, ArtToken::Right, ArtToken::ProstheticUse]);
+        config.bind(combo, Release::Tool(75300));
         assert!(collect_availability_uids(&config).contains(&75300));
 
         filter_config_by_availability_with(&mut config, |uid| uid != 75300);
-        assert!(config.tools3.is_empty());
+        assert!(config.combos.is_empty());
     }
 
     #[test]

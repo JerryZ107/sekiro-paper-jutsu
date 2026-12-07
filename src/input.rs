@@ -10,7 +10,10 @@ use crate::{
 //
 //----------------------------------------------------------------------------
 
-/// `r` = mouse right = block, `l` = mouse left = attack, `e` = interact, `f` = grapple/hook.
+/// Unified combo tokens: `r` = mouse right = block, `l` = mouse left = attack,
+/// `e` = interact, `f` = grapple/hook, `q` = switch prosthetic, `t` = use
+/// prosthetic. Combat-art bindings only use the first eleven; prosthetic
+/// bindings may also end on `q`/`t`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ArtToken {
     Up,
@@ -24,6 +27,8 @@ pub enum ArtToken {
     Jump,
     Sprint,
     Crouch,
+    ProstheticSwitch,
+    ProstheticUse,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -34,6 +39,7 @@ pub struct ArtCombo {
 }
 
 impl ArtCombo {
+    #[cfg(test)]
     pub const fn empty() -> ArtCombo {
         ArtCombo {
             first: None,
@@ -42,6 +48,7 @@ impl ArtCombo {
         }
     }
 
+    #[cfg(test)]
     pub const fn pair(a: ArtToken, b: ArtToken) -> ArtCombo {
         ArtCombo {
             first: Some(a),
@@ -50,6 +57,7 @@ impl ArtCombo {
         }
     }
 
+    #[cfg(test)]
     pub const fn triple(a: ArtToken, b: ArtToken, c: ArtToken) -> ArtCombo {
         ArtCombo {
             first: Some(a),
@@ -80,6 +88,26 @@ impl ArtCombo {
         usize::from(self.first.is_some()) + usize::from(self.second.is_some()) + usize::from(self.third.is_some())
     }
 
+    /// Rebuild a combo from a packed key ([`pack_tokens`]). The key is
+    /// right-aligned, so a missing high nibble means a shorter combo.
+    pub fn from_packed(key: u16) -> ArtCombo {
+        let a = ((key >> 8) & 0xF) as u8;
+        let b = ((key >> 4) & 0xF) as u8;
+        let c = (key & 0xF) as u8;
+        let (first, second, third) = if a != 0 {
+            (a, b, c)
+        } else if b != 0 {
+            (b, c, 0)
+        } else {
+            (c, 0, 0)
+        };
+        ArtCombo {
+            first: ArtToken::from_index(first),
+            second: ArtToken::from_index(second),
+            third: ArtToken::from_index(third),
+        }
+    }
+
     pub fn is_rl(self) -> bool {
         matches!(
             (self.first, self.second, self.third),
@@ -89,7 +117,10 @@ impl ArtCombo {
 }
 
 impl ArtToken {
-    pub const ALL: [ArtToken; 11] = [
+    /// Edge-processing order within one frame: directions first, then the
+    /// action tokens (`r` before `e`/`l`, so same-frame `rl` stays `r`→`l`),
+    /// and `q`/`t` last.
+    pub const ALL: [ArtToken; 13] = [
         ArtToken::Up,
         ArtToken::Right,
         ArtToken::Down,
@@ -101,6 +132,8 @@ impl ArtToken {
         ArtToken::Sprint,
         ArtToken::Crouch,
         ArtToken::Attack,
+        ArtToken::ProstheticSwitch,
+        ArtToken::ProstheticUse,
     ];
 
     #[inline(always)]
@@ -117,7 +150,30 @@ impl ArtToken {
             ArtToken::Sprint => 9,
             ArtToken::Crouch => 10,
             ArtToken::Attack => 11,
+            ArtToken::ProstheticSwitch => 12,
+            ArtToken::ProstheticUse => 13,
         }
+    }
+
+    /// Inverse of [`ArtToken::index`]; `0` is the empty history nibble.
+    #[inline(always)]
+    pub const fn from_index(index: u8) -> Option<ArtToken> {
+        Some(match index {
+            1 => ArtToken::Up,
+            2 => ArtToken::Right,
+            3 => ArtToken::Down,
+            4 => ArtToken::Left,
+            5 => ArtToken::Block,
+            6 => ArtToken::Interact,
+            7 => ArtToken::Grapple,
+            8 => ArtToken::Jump,
+            9 => ArtToken::Sprint,
+            10 => ArtToken::Crouch,
+            11 => ArtToken::Attack,
+            12 => ArtToken::ProstheticSwitch,
+            13 => ArtToken::ProstheticUse,
+            _ => return None,
+        })
     }
 
     #[inline(always)]
@@ -134,8 +190,23 @@ impl ArtToken {
             ArtToken::Sprint => 1 << 8,
             ArtToken::Crouch => 1 << 9,
             ArtToken::Attack => 1 << 10,
+            ArtToken::ProstheticSwitch => 1 << 11,
+            ArtToken::ProstheticUse => 1 << 12,
         }
     }
+}
+
+/// Pack 1..=3 tokens right-aligned into 4-bit nibbles; the newest token is
+/// always the low nibble (`key & 0xF`). Leading tokens that are absent stay 0,
+/// so 1-key (1..=13), 2-key (0x10..=0xDF) and 3-key (0x100..=0xDFF) values can
+/// never collide.
+#[inline(always)]
+pub fn pack_tokens(tokens: &[ArtToken]) -> u16 {
+    let mut key = 0u16;
+    for token in tokens.iter().take(3) {
+        key = (key << 4) | token.index() as u16;
+    }
+    key
 }
 
 /// One frame of action state, derived exactly once from the physical directions
@@ -193,6 +264,14 @@ impl ActionFrame {
         if action & CROUCH != 0 || crouch_held {
             held |= ArtToken::Crouch.bit();
         }
+        // Prosthetic keys join the same unified token space so a single matcher
+        // can fire `↑q`-style bindings and bare `q`/`t`.
+        if action & SWITCH_PROSTHETIC != 0 {
+            held |= ArtToken::ProstheticSwitch.bit();
+        }
+        if action & USE_PROSTHETIC != 0 {
+            held |= ArtToken::ProstheticUse.bit();
+        }
 
         self.last_held = self.held;
         self.held = held;
@@ -236,11 +315,6 @@ impl ActionFrame {
     }
 
     #[inline(always)]
-    pub fn switch_prosthetic_pressed(self) -> bool {
-        self.switch_prosthetic_pressed
-    }
-
-    #[inline(always)]
     pub fn dodging(self) -> bool {
         self.dodging
     }
@@ -259,6 +333,15 @@ impl ActionFrame {
             released: last_held & !held,
             ..Self::default()
         }
+    }
+
+    /// Test-only: drive the prosthetic key booleans, which normally come from
+    /// the game's action bits in [`ActionFrame::update`].
+    #[cfg(test)]
+    pub(crate) fn with_prosthetic_keys_for_test(mut self, switch: bool, use_prosthetic: bool) -> Self {
+        self.switch_prosthetic = switch;
+        self.use_prosthetic = use_prosthetic;
+        self
     }
 }
 
@@ -349,157 +432,78 @@ fn opposite_direction(token: ArtToken) -> Option<ArtToken> {
     })
 }
 
-/// Key type for `ComboTable`. Index 0 is reserved for "no token".
-pub trait ComboKey: Copy + Eq {
-    fn index(self) -> usize;
-}
-
-/// Fixed-size, allocation-free map for two- or three-token combos. This is
-/// the fork's equivalent of dec32/sekiro-battle-instinct's `InputsTrie<T>`:
-/// the key is a compact sequence of token indices and lookup is a direct array
-/// access. Three nibbles (first/second/third) need 4096 slots.
-pub const COMBO_TABLE_SIZE: usize = 4096;
-
-#[derive(Clone, Debug)]
-pub struct ComboTable<K: ComboKey, T> {
-    entries: [Option<(K, T)>; COMBO_TABLE_SIZE],
-}
-
-impl<K: ComboKey, T> Default for ComboTable<K, T> {
-    fn default() -> Self {
-        Self::new()
+/// Decode a packed key into its tokens (oldest first, zero-padded) and length.
+#[inline(always)]
+pub fn unpack_tokens(key: u16) -> ([u8; 3], u8) {
+    let a = ((key >> 8) & 0xF) as u8;
+    let b = ((key >> 4) & 0xF) as u8;
+    let c = (key & 0xF) as u8;
+    if a != 0 {
+        ([a, b, c], 3)
+    } else if b != 0 {
+        ([b, c, 0], 2)
+    } else {
+        ([c, 0, 0], 1)
     }
 }
 
-impl<K: ComboKey, T> ComboTable<K, T> {
-    pub fn new() -> Self {
-        Self {
-            entries: std::array::from_fn(|_| None),
-        }
-    }
+/// History depth; equals the longest supported binding (3 keys).
+pub const COMBO_HISTORY: usize = 3;
 
-    #[inline]
-    pub fn get(&self, key: &K) -> Option<&T> {
-        self.entries[key.index()].as_ref().map(|(_, value)| value)
-    }
-
-    #[inline]
-    pub fn contains_key(&self, key: &K) -> bool {
-        self.entries[key.index()].is_some()
-    }
-
-    pub fn insert(&mut self, key: K, value: T) -> Option<T> {
-        self.entries[key.index()].replace((key, value)).map(|(_, old)| old)
-    }
-
-    pub fn remove(&mut self, key: &K) -> Option<T> {
-        self.entries[key.index()].take().map(|(_, value)| value)
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.iter().filter(|entry| entry.is_some()).count()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.iter().all(Option::is_none)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &T)> {
-        self.entries
-            .iter()
-            .filter_map(|entry| entry.as_ref().map(|(key, value)| (key, value)))
-    }
-
-    pub fn keys(&self) -> impl Iterator<Item = &K> {
-        self.entries
-            .iter()
-            .filter_map(|entry| entry.as_ref().map(|(key, _)| key))
-    }
-
-    pub fn values(&self) -> impl Iterator<Item = &T> {
-        self.entries
-            .iter()
-            .filter_map(|entry| entry.as_ref().map(|(_, value)| value))
-    }
-
-    pub fn retain<F>(&mut self, mut keep: F)
-    where
-        F: FnMut(&K, &T) -> bool,
-    {
-        for entry in &mut self.entries {
-            let remove = entry.as_ref().is_some_and(|(key, value)| !keep(key, value));
-            if remove {
-                *entry = None;
-            }
-        }
-    }
+/// Bit of one token nibble; nibble 0 means "empty" and has no bit.
+#[inline(always)]
+const fn nibble_bit(nibble: u16) -> u16 {
+    if nibble == 0 { 0 } else { 1 << (nibble - 1) }
 }
 
-impl<K: ComboKey, T> IntoIterator for ComboTable<K, T> {
-    type Item = (K, T);
-    type IntoIter = std::iter::Flatten<std::array::IntoIter<Option<(K, T)>, COMBO_TABLE_SIZE>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter().flatten()
-    }
+/// Which release path a bound sequence drives. The matcher only needs the
+/// kind to pick the two-key window: prosthetics use the cfg tool window,
+/// combat arts use the per-first-key window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BindingKind {
+    Art,
+    Tool,
 }
 
-impl<'a, K: ComboKey, T> IntoIterator for &'a ComboTable<K, T> {
-    type Item = (&'a K, &'a T);
-    type IntoIter =
-        std::iter::FilterMap<std::slice::Iter<'a, Option<(K, T)>>, fn(&'a Option<(K, T)>) -> Option<(&'a K, &'a T)>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        fn project<'a, K, T>(entry: &'a Option<(K, T)>) -> Option<(&'a K, &'a T)> {
-            entry.as_ref().map(|(key, value)| (key, value))
-        }
-        self.entries.iter().filter_map(project::<K, T>)
-    }
-}
-
-impl<K: ComboKey, T> FromIterator<(K, T)> for ComboTable<K, T> {
-    fn from_iter<I: IntoIterator<Item = (K, T)>>(iter: I) -> Self {
-        let mut table = Self::new();
-        for (key, value) in iter {
-            table.insert(key, value);
-        }
-        table
-    }
-}
-
-/// ArtCombo uses token index 0 for `None`, 1..=11 for real tokens. The
-/// three nibbles keep pair and triple lookups in the same direct-access table.
-impl ComboKey for ArtCombo {
-    fn index(self) -> usize {
-        let first = self.first.map_or(0, ArtToken::index);
-        let second = self.second.map_or(0, ArtToken::index);
-        let third = self.third.map_or(0, ArtToken::index);
-        ((first as usize) << 8) | ((second as usize) << 4) | third as usize
-    }
-}
-
-/// Last two or three combat-art key edges within their perception windows.
-pub struct ArtComboWindow {
-    first: Option<ArtToken>,
-    second: Option<ArtToken>,
-    third: Option<ArtToken>,
-    age: u16,
-    completed_this_frame: Option<ArtCombo>,
-    /// `l` after `r` outside the configured rl window.
-    late_rl_rejected: bool,
-    /// Current physical token bitmask, updated once per frame by `tick_frame`.
+/// Passive three-key combo matcher.
+///
+/// The window stores only the raw key history (up to [`COMBO_HISTORY`] tokens
+/// plus the frame each was pressed on); it keeps no matching-progress state
+/// machine. Matching runs once per key edge and takes the longest contiguous
+/// suffix that is bound, still has every upstream key held, and fits its
+/// per-stage window.
+///
+/// Nothing expires per frame: [`ComboWindow::begin_frame`] only advances `now`,
+/// and a stale entry simply stops matching once its age exceeds the window.
+pub struct ComboWindow {
+    /// Three steps x 4 bit; the newest token is the low nibble, 0 = empty.
+    hist: u16,
+    /// Press frame of every step; index 0 is the newest.
+    stamp: [u16; COMBO_HISTORY],
+    now: u16,
+    len: u8,
+    /// Current physical token bitmask, refreshed once per frame.
     held: u16,
+    /// `l` pressed after `r` outside the configured rl window.
+    late_rl_rejected: bool,
     max_age_rl: Frames,
+    max_age_tool: Frames,
+    /// Config-time mask: tokens that can start a 2+ key binding.
+    prefix1: u16,
+    /// Config-time mask over `(first, second)` of three-key bindings.
+    prefix2: [u64; 3],
     #[cfg(test)]
     test_last_held: u16,
+    #[cfg(test)]
+    test_completed: Option<u16>,
 }
 
-impl ArtComboWindow {
+impl ComboWindow {
     /// ~300ms at 60fps for most combo stages (~0.3s).
     const MAX_AGE: Frames = Frames::standard(18);
     /// Same window for `ee` / e-then-X and `ff` / f-then-X (~0.3s).
     const MAX_AGE_FF: Frames = Frames::standard(18);
-    /// Longer window when first key is `l` (attack), ~0.7s @60fps.
+    /// Longer window when the first key is `l` (attack), ~0.7s @60fps.
     const MAX_AGE_L: Frames = Frames::standard(42);
     /// First -> middle stage of a three-key combo (~0.3s).
     const TRIPLE_STAGE: Frames = Frames::standard(18);
@@ -507,85 +511,222 @@ impl ArtComboWindow {
     /// must still be held when the tail is pressed, so the longer window does
     /// not make accidental triggers more likely.
     const TRIPLE_TAIL_STAGE: Frames = Frames::standard(60);
+    /// One nibble / two nibbles / three nibbles.
+    const MASK: [u16; 4] = [0, 0x000F, 0x00FF, 0x0FFF];
+    /// Packed `r` -> `l`.
+    const RL_KEY: u16 = ((ArtToken::Block.index() as u16) << 4) | ArtToken::Attack.index() as u16;
+    /// Number of distinct tokens, used to index the `(first, second)` bitmap.
+    const TOKEN_SPAN: usize = 13;
 
-    pub fn new(max_age_rl: Frames) -> ArtComboWindow {
-        ArtComboWindow {
-            first: None,
-            second: None,
-            third: None,
-            age: 0,
-            completed_this_frame: None,
-            late_rl_rejected: false,
+    pub fn new(max_age_rl: Frames, max_age_tool: Frames) -> ComboWindow {
+        ComboWindow {
+            hist: 0,
+            stamp: [0; COMBO_HISTORY],
+            now: 0,
+            len: 0,
             held: 0,
+            late_rl_rejected: false,
             max_age_rl,
+            max_age_tool,
+            prefix1: 0,
+            prefix2: [0; 3],
             #[cfg(test)]
             test_last_held: 0,
+            #[cfg(test)]
+            test_completed: None,
         }
     }
 
-    /// Consume the shared per-frame action edges. A two-token prefix always
-    /// completes here; production code uses [`Self::tick_frame_with`] so a
-    /// configured pair wins before the third key is inspected.
-    #[allow(dead_code)]
-    pub fn tick_frame(&mut self, frame: &ActionFrame) {
-        self.tick_frame_with(frame, |_| true);
+    /// Install the config-time pending masks. Rebuilt whenever the effective
+    /// binding table changes (load, reload, availability filter).
+    pub fn set_prefix_masks(&mut self, prefix1: u16, prefix2: [u64; 3]) {
+        self.prefix1 = prefix1;
+        self.prefix2 = prefix2;
     }
 
-    /// Consume action edges, using `combo_is_bound` to decide whether a pair
-    /// is a complete trigger or merely the prefix of a three-key trigger.
-    /// A bound pair fires immediately; remaining edges in the same frame are
-    /// deliberately ignored so the third key cannot preempt it.
-    pub fn tick_frame_with<F>(&mut self, frame: &ActionFrame, combo_is_bound: F)
+    /// Advance one tick and refresh the held mask. This is the only per-frame
+    /// work in the window.
+    pub fn begin_frame(&mut self, held: u16) {
+        self.now = self.now.wrapping_add(1);
+        self.held = held;
+        #[cfg(test)]
+        {
+            self.test_completed = None;
+        }
+    }
+
+    /// Record one key edge and try to complete a combo. Returns the packed key
+    /// of the fired combo (3-key first, then 2-key, then a bare 1-key bind) or
+    /// `None`; on `None` the history is kept so the key can start the next one.
+    pub fn push_and_match<F>(&mut self, token: ArtToken, lookup: F) -> Option<u16>
     where
-        F: Fn(ArtCombo) -> bool,
+        F: Fn(u16) -> Option<BindingKind>,
     {
-        self.completed_this_frame = None;
-        let mut updated = false;
-        let mut fired = false;
-
-        // The current held mask must be visible to push for same-frame
-        // BLOCK+ATTACK validation, so update it before processing edges.
-        self.held = frame.held_mask();
-
-        // Order matters for same-frame sequences: directions, block, interact,
-        // grapple, jump, sprint, crouch, attack.
-        for token in ArtToken::ALL {
-            if frame.pressed(token) {
-                let (did_update, did_fire) = self.push(token, &combo_is_bound);
-                updated |= did_update;
-                if did_fire {
-                    fired = true;
-                    break;
+        self.push(token);
+        if self.len >= 3 {
+            let key = self.hist & Self::MASK[3];
+            if let Some(kind) = lookup(key) {
+                if self.chain_held(3) && self.windows_ok(3, kind) {
+                    return self.fire(key);
                 }
             }
         }
-
-        if fired || updated {
-            self.age = 0;
-        } else {
-            self.age = self.age.saturating_add(1);
-            let block_held = self.held & ArtToken::Block.bit() != 0;
-            let max_age = match (self.first, self.second, self.third) {
-                (Some(ArtToken::Attack), None, None) => Self::MAX_AGE_L.as_actual(),
-                (Some(ArtToken::Interact), None, None) | (Some(ArtToken::Grapple), None, None) => {
-                    Self::MAX_AGE_FF.as_actual()
+        if self.len >= 2 {
+            let key = self.hist & Self::MASK[2];
+            if let Some(kind) = lookup(key) {
+                if self.chain_held(2) {
+                    if self.windows_ok(2, kind) {
+                        return self.fire(key);
+                    }
+                    if kind == BindingKind::Art && key == Self::RL_KEY {
+                        self.late_rl_rejected = true;
+                    }
                 }
-                // After `r`, `rl` window while block held; +1 frame so late `l` can set `late_rl_rejected`.
-                (Some(ArtToken::Block), None, None) if block_held => {
-                    let rl_age = self.max_age_rl.as_actual().saturating_add(1);
-                    rl_age.max(Self::TRIPLE_STAGE.as_actual())
-                }
-                (Some(_), Some(_), None) => Self::TRIPLE_TAIL_STAGE.as_actual(),
-                _ => Self::MAX_AGE.as_actual(),
-            };
-            if self.age >= max_age {
-                self.clear();
             }
+        }
+        let key = self.hist & Self::MASK[1];
+        if lookup(key).is_some() {
+            return self.fire(key);
+        }
+        None
+    }
+
+    fn push(&mut self, token: ArtToken) {
+        self.hist = ((self.hist << 4) | token.index() as u16) & Self::MASK[3];
+        self.stamp = [self.now, self.stamp[0], self.stamp[1]];
+        self.len = (self.len + 1).min(COMBO_HISTORY as u8);
+    }
+
+    fn fire(&mut self, key: u16) -> Option<u16> {
+        #[cfg(test)]
+        {
+            self.test_completed = Some(key);
+        }
+        self.hist = 0;
+        self.len = 0;
+        Some(key)
+    }
+
+    /// Every upstream key (`hist[1..len]`) must still be held when the tail is
+    /// pressed. The tail itself is in `held` by definition of a press edge.
+    fn chain_held(&self, len: u8) -> bool {
+        let mut mask = 0u16;
+        if len >= 3 {
+            mask |= nibble_bit((self.hist >> 8) & 0xF);
+        }
+        if len >= 2 {
+            mask |= nibble_bit((self.hist >> 4) & 0xF);
+        }
+        self.held & mask == mask
+    }
+
+    fn windows_ok(&self, len: u8, kind: BindingKind) -> bool {
+        match len {
+            2 => {
+                let window = if kind == BindingKind::Tool {
+                    self.max_age_tool.as_actual()
+                } else {
+                    let first = (self.hist >> 4) & 0xF;
+                    if first == ArtToken::Block.index() as u16 {
+                        self.max_age_rl.as_actual()
+                    } else {
+                        self.pair_window(first)
+                    }
+                };
+                self.gap(0, 1) <= window
+            }
+            3 => {
+                // Prosthetic triples keep using the cfg tool window for the
+                // first -> middle stage; combat-art triples use the fixed 0.3s.
+                let stage = if kind == BindingKind::Tool {
+                    self.max_age_tool.as_actual()
+                } else {
+                    Self::TRIPLE_STAGE.as_actual()
+                };
+                self.gap(1, 2) <= stage && self.gap(0, 1) <= Self::TRIPLE_TAIL_STAGE.as_actual()
+            }
+            _ => true,
         }
     }
 
-    /// Test-only compatibility wrapper. Production code calls
-    /// `tick_frame_with`.
+    fn pair_window(&self, first: u16) -> u16 {
+        match ArtToken::from_index(first as u8) {
+            Some(ArtToken::Attack) => Self::MAX_AGE_L.as_actual(),
+            Some(ArtToken::Interact | ArtToken::Grapple) => Self::MAX_AGE_FF.as_actual(),
+            _ => Self::MAX_AGE.as_actual(),
+        }
+    }
+
+    fn gap(&self, newer: usize, older: usize) -> u16 {
+        self.stamp[newer].wrapping_sub(self.stamp[older])
+    }
+
+    fn age(&self, index: usize) -> u16 {
+        self.now.wrapping_sub(self.stamp[index])
+    }
+
+    /// Test-friendly view of the last fired combo.
+    #[cfg(test)]
+    pub fn take_completed_combo(&mut self) -> Option<ArtCombo> {
+        self.test_completed.take().map(ArtCombo::from_packed)
+    }
+
+    pub fn take_late_rl_rejected(&mut self) -> bool {
+        let value = self.late_rl_rejected;
+        self.late_rl_rejected = false;
+        value
+    }
+
+    /// True while the newest key is the first key of some 2+ key binding and
+    /// still inside its first-key window.
+    #[cfg(test)]
+    pub fn awaiting_second(&self) -> bool {
+        let newest = self.hist & Self::MASK[1];
+        newest != 0 && self.prefix1 & nibble_bit(newest) != 0 && self.age(0) < self.pair_window(newest)
+    }
+
+    /// Block first (or a three-key prefix that starts with block), waiting for
+    /// the next key. Used to strip vanilla ATTACK while the combo is pending.
+    pub fn awaiting_block_combo(&self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let newest = self.hist & Self::MASK[1];
+        if newest == ArtToken::Block.index() as u16
+            && self.prefix1 & nibble_bit(newest) != 0
+            && self.age(0) < self.max_age_rl.as_actual()
+        {
+            return true;
+        }
+        self.prefix2_hit()
+    }
+
+    /// The last two keys are the first two keys of some three-key binding.
+    fn prefix2_hit(&self) -> bool {
+        if self.len < 2 {
+            return false;
+        }
+        let first = (self.hist >> 4) & 0xF;
+        let second = self.hist & 0xF;
+        if first == 0 || second == 0 {
+            return false;
+        }
+        let index = (first as usize - 1) * Self::TOKEN_SPAN + (second as usize - 1);
+        self.prefix2[index / 64] & (1u64 << (index % 64)) != 0 && self.age(1) < Self::TRIPLE_STAGE.as_actual()
+    }
+
+    /// Whether the physical key/direction for `token` is currently held.
+    pub fn token_held(&self, token: ArtToken) -> bool {
+        self.held & token.bit() != 0
+    }
+
+    pub fn clear(&mut self) {
+        self.hist = 0;
+        self.len = 0;
+    }
+
+    /// Test wrapper with the original positional signature; the prosthetic
+    /// tokens are not exercised here.
     #[cfg(test)]
     pub fn tick(
         &mut self,
@@ -617,8 +758,8 @@ impl ArtComboWindow {
         );
     }
 
-    /// Test wrapper that lets a test model which pair/triple prefixes are
-    /// configured, matching the real config lookup used by `core.rs`.
+    /// Test wrapper that models which bindings are configured. One-key bindings
+    /// are excluded so the wrapper keeps the old two/three-key semantics.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn tick_with<F>(
@@ -639,184 +780,70 @@ impl ArtComboWindow {
         F: Fn(ArtCombo) -> bool,
     {
         let mut held = 0u16;
-        if up {
-            held |= ArtToken::Up.bit();
+        for (token, on) in [
+            (ArtToken::Up, up),
+            (ArtToken::Right, right),
+            (ArtToken::Down, down),
+            (ArtToken::Left, left),
+            (ArtToken::Block, block),
+            (ArtToken::Attack, attack),
+            (ArtToken::Interact, interact),
+            (ArtToken::Grapple, grapple),
+            (ArtToken::Jump, jump),
+            (ArtToken::Sprint, sprint),
+            (ArtToken::Crouch, crouch),
+        ] {
+            if on {
+                held |= token.bit();
+            }
         }
-        if right {
-            held |= ArtToken::Right.bit();
-        }
-        if down {
-            held |= ArtToken::Down.bit();
-        }
-        if left {
-            held |= ArtToken::Left.bit();
-        }
-        if block {
-            held |= ArtToken::Block.bit();
-        }
-        if attack {
-            held |= ArtToken::Attack.bit();
-        }
-        if interact {
-            held |= ArtToken::Interact.bit();
-        }
-        if grapple {
-            held |= ArtToken::Grapple.bit();
-        }
-        if jump {
-            held |= ArtToken::Jump.bit();
-        }
-        if sprint {
-            held |= ArtToken::Sprint.bit();
-        }
-        if crouch {
-            held |= ArtToken::Crouch.bit();
-        }
-
-        let frame = ActionFrame::from_held_for_test(held, self.test_last_held);
+        self.recompute_test_masks(&combo_is_bound);
+        self.begin_frame(held);
+        let pressed = held & !self.test_last_held;
         self.test_last_held = held;
-        self.tick_frame_with(&frame, combo_is_bound);
+        for token in ArtToken::ALL {
+            if pressed & token.bit() == 0 {
+                continue;
+            }
+            let lookup = |key: u16| {
+                (key > Self::MASK[1] && combo_is_bound(ArtCombo::from_packed(key))).then_some(BindingKind::Art)
+            };
+            if self.push_and_match(token, lookup).is_some() {
+                break;
+            }
+        }
     }
 
-    /// Returns `(state_changed, completed_trigger)`.
-    fn push<F>(&mut self, token: ArtToken, combo_is_bound: &F) -> (bool, bool)
+    /// Derive the pending masks from a test predicate (brute force, test only).
+    #[cfg(test)]
+    fn recompute_test_masks<F>(&mut self, is_bound: &F)
     where
         F: Fn(ArtCombo) -> bool,
     {
-        match (self.first, self.second, self.third) {
-            (None, _, _) => {
-                self.first = Some(token);
-                self.second = None;
-                self.third = None;
-                (true, false)
-            }
-            (Some(a), None, _) => {
-                let pair = ArtCombo::pair(a, token);
-                let pair_bound = combo_is_bound(pair);
-
-                // A configured pair only fires when the first key is still
-                // held as the tail is pressed, matching the hold-chain rule
-                // used by three-key combos. Same-key pairs such as `ee` still
-                // work because the new press puts that key into `held`.
-                if pair_bound && !self.token_held(a) {
-                    log::debug!("ART_HOLD reject pair={:?}->{:?} held={:#013b} age={}", a, token, self.held, self.age);
-                    if a == ArtToken::Block && token == ArtToken::Attack && self.age >= self.max_age_rl.as_actual() {
-                        self.late_rl_rejected = true;
-                    }
-                    self.clear();
-                    return (false, false);
+        let mut prefix1 = 0u16;
+        let mut prefix2 = [0u64; 3];
+        for first in ArtToken::ALL {
+            for second in ArtToken::ALL {
+                if is_bound(ArtCombo::from_packed(pack_tokens(&[first, second]))) {
+                    prefix1 |= first.bit();
                 }
-
-                // The special `r` -> `l` rule additionally requires the attack
-                // edge to be inside the configured rl window.
-                if pair_bound && a == ArtToken::Block && token == ArtToken::Attack {
-                    if self.age >= self.max_age_rl.as_actual() {
-                        self.late_rl_rejected = true;
-                        self.clear();
-                        return (false, false);
+                for third in ArtToken::ALL {
+                    if is_bound(ArtCombo::from_packed(pack_tokens(&[first, second, third]))) {
+                        prefix1 |= first.bit();
+                        let index = (first.index() as usize - 1) * Self::TOKEN_SPAN + (second.index() as usize - 1);
+                        prefix2[index / 64] |= 1u64 << (index % 64);
                     }
                 }
-
-                if pair_bound {
-                    self.second = Some(token);
-                    self.third = None;
-                    self.completed_this_frame = Some(pair);
-                    (true, true)
-                } else if self.token_held(a) && self.age < Self::TRIPLE_STAGE.as_actual() {
-                    // No double match and the first key is still held: this
-                    // edge is the middle key of a possible triple.
-                    self.second = Some(token);
-                    self.third = None;
-                    self.age = 0;
-                    (true, false)
-                } else {
-                    // A triple must keep every upstream key held. Releasing
-                    // the first key before the middle edge invalidates it.
-                    if a == ArtToken::Block && token == ArtToken::Attack && self.age >= self.max_age_rl.as_actual() {
-                        self.late_rl_rejected = true;
-                    }
-                    self.clear();
-                    (false, false)
-                }
-            }
-            (Some(a), Some(b), None) => {
-                let triple = ArtCombo::triple(a, b, token);
-                let chain_held = self.token_held(a) && self.token_held(b);
-                if combo_is_bound(triple) && chain_held && self.age < Self::TRIPLE_TAIL_STAGE.as_actual() {
-                    self.third = Some(token);
-                    self.completed_this_frame = Some(triple);
-                    (true, true)
-                } else {
-                    // A failed triple still contributes its tail key. Treat it
-                    // as the first key of a fresh sequence so a following key
-                    // can start a new pair/triple immediately.
-                    self.first = Some(token);
-                    self.second = None;
-                    self.third = None;
-                    self.age = 0;
-                    (true, false)
-                }
-            }
-            (Some(_), Some(_), Some(_)) => {
-                self.first = Some(token);
-                self.second = None;
-                self.third = None;
-                (true, false)
             }
         }
-    }
-
-    /// Two- or three-token combo completed on this frame, if any.
-    pub fn take_completed(&mut self) -> Option<ArtCombo> {
-        self.completed_this_frame.take()
-    }
-
-    pub fn take_late_rl_rejected(&mut self) -> bool {
-        let v = self.late_rl_rejected;
-        self.late_rl_rejected = false;
-        v
-    }
-
-    /// True when the first token is held and we are waiting for the second.
-    pub fn awaiting_second(&self) -> bool {
-        self.first.is_some() && self.second.is_none()
-    }
-
-    /// True when a two-token prefix did not match and we are waiting for the
-    /// third key of a three-token combo.
-    #[allow(dead_code)]
-    pub fn awaiting_third(&self) -> bool {
-        self.first.is_some() && self.second.is_some() && self.third.is_none()
-    }
-
-    /// Block first, waiting for the second or third key.
-    pub fn awaiting_block_combo(&self) -> bool {
-        matches!(self.first, Some(ArtToken::Block)) && self.third.is_none()
-    }
-
-    /// Block first, waiting for second (e.g. `rl`, `r↑`).
-    #[allow(dead_code)]
-    pub fn awaiting_block_second(&self) -> bool {
-        matches!(self.first, Some(ArtToken::Block)) && self.second.is_none()
-    }
-
-    /// Whether the physical key/direction for `token` is currently held.
-    pub fn token_held(&self, token: ArtToken) -> bool {
-        self.held & token.bit() != 0
-    }
-
-    pub fn clear(&mut self) {
-        self.first = None;
-        self.second = None;
-        self.third = None;
-        self.age = 0;
-        self.completed_this_frame = None;
+        self.prefix1 = prefix1;
+        self.prefix2 = prefix2;
     }
 }
 
 #[cfg(test)]
 mod test {
-    use super::{ArtCombo, ArtComboWindow, ArtToken, DirectionBuffer};
+    use super::{ArtCombo, ArtToken, BindingKind, ComboWindow, DirectionBuffer, pack_tokens};
     use crate::frame::Frames;
 
     #[test]
@@ -858,51 +885,51 @@ mod test {
     #[test]
     fn test_art_button_pairs() {
         // same-frame rl
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick(
             false, false, false, false, true, true, false, false, false, false, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Block, ArtToken::Attack))
         );
 
         // same-frame r+e
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick(
             false, false, false, false, true, false, true, false, false, false, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Block, ArtToken::Interact))
         );
 
         // same-frame e+l
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick(
             false, false, false, false, false, true, true, false, false, false, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Interact, ArtToken::Attack))
         );
 
         // sequential e+r
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick(
             false, false, false, false, false, false, true, false, false, false, false,
         );
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
         w.tick(
             false, false, false, false, true, false, true, false, false, false, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Interact, ArtToken::Block))
         );
 
         // sequential rl with block held until attack
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick(
             false, false, false, false, true, false, false, false, false, false, false,
         );
@@ -915,12 +942,12 @@ mod test {
             false, false, false, false, true, true, false, false, false, false, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Block, ArtToken::Attack))
         );
 
         // block released before attack: no rl
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick(
             false, false, false, false, true, false, false, false, false, false, false,
         );
@@ -932,10 +959,10 @@ mod test {
         w.tick(
             false, false, false, false, false, true, false, false, false, false, false,
         );
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
 
         // hold block past rl window then attack: no rl
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick(
             false, false, false, false, true, false, false, false, false, false, false,
         );
@@ -947,11 +974,11 @@ mod test {
         w.tick(
             false, false, false, false, true, true, false, false, false, false, false,
         );
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
         assert!(w.take_late_rl_rejected());
 
         // within rl window while both held
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
         w.tick(
             false, false, false, false, true, false, false, false, false, false, false,
         );
@@ -964,26 +991,26 @@ mod test {
             false, false, false, false, true, true, false, false, false, false, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Block, ArtToken::Attack))
         );
 
         // The grapple key is an independent token and can form the same pairs as interact.
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick(
             false, false, false, false, false, false, false, true, false, false, false,
         );
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
         w.tick(
             false, false, false, false, false, true, false, true, false, false, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Grapple, ArtToken::Attack))
         );
 
         // f then r
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick(
             false, false, false, false, false, false, false, true, false, false, false,
         );
@@ -991,7 +1018,7 @@ mod test {
             false, false, false, false, true, false, false, true, false, false, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Grapple, ArtToken::Block))
         );
         assert!(w.token_held(ArtToken::Grapple));
@@ -1000,7 +1027,7 @@ mod test {
     #[test]
     fn triple_combo_fires_after_unbound_pair_prefix() {
         let triple = ArtCombo::triple(ArtToken::Up, ArtToken::Right, ArtToken::Attack);
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
 
         w.tick_with(
             true,
@@ -1016,7 +1043,7 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
 
         // Middle key arrives while the first key is still held.
         w.tick_with(
@@ -1033,8 +1060,7 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert!(w.take_completed().is_none());
-        assert!(w.awaiting_third());
+        assert!(w.take_completed_combo().is_none());
 
         // Tail arrives while both upstream keys are still held.
         w.tick_with(
@@ -1051,13 +1077,13 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert_eq!(w.take_completed(), Some(triple));
+        assert_eq!(w.take_completed_combo(), Some(triple));
     }
 
     #[test]
     fn failed_triple_retains_tail_key_as_new_sequence_start() {
         let pair = ArtCombo::pair(ArtToken::Block, ArtToken::Up);
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
 
         // Down -> Jump is an unbound pair prefix, so Jump becomes the middle
         // key of a possible three-key combo.
@@ -1089,7 +1115,6 @@ mod test {
             false,
             |combo| combo == pair,
         );
-        assert!(w.awaiting_third());
 
         // Down+Jump+Block is not bound. The failed triple's tail key (Block)
         // must remain as the first key for the next sequence.
@@ -1107,9 +1132,8 @@ mod test {
             false,
             |combo| combo == pair,
         );
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
         assert!(w.awaiting_second());
-        assert!(!w.awaiting_third());
 
         // Forward while Block is still held now completes Block+Forward.
         w.tick_with(
@@ -1126,7 +1150,7 @@ mod test {
             false,
             |combo| combo == pair,
         );
-        assert_eq!(w.take_completed(), Some(pair));
+        assert_eq!(w.take_completed_combo(), Some(pair));
     }
 
     #[test]
@@ -1134,7 +1158,7 @@ mod test {
         let triple = ArtCombo::triple(ArtToken::Up, ArtToken::Right, ArtToken::Attack);
 
         // Releasing the first key before the middle edge invalidates it.
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
         w.tick_with(
             true,
             false,
@@ -1163,11 +1187,10 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert!(w.take_completed().is_none());
-        assert!(!w.awaiting_third());
+        assert!(w.take_completed_combo().is_none());
 
         // Releasing the middle key before the tail edge also invalidates it.
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
         w.tick_with(
             true,
             false,
@@ -1210,14 +1233,14 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
     }
 
     #[test]
     fn unbound_block_attack_prefix_uses_three_key_window() {
         let triple = ArtCombo::triple(ArtToken::Block, ArtToken::Attack, ArtToken::Interact);
         // The normal rl double window is only 0.1s, but the triple stage is 0.3s.
-        let mut w = ArtComboWindow::new(Frames::standard(6));
+        let mut w = ComboWindow::new(Frames::standard(6), Frames::standard(6));
         w.tick_with(
             false,
             false,
@@ -1262,7 +1285,6 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert!(w.awaiting_third());
 
         w.tick_with(
             false,
@@ -1278,13 +1300,13 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert_eq!(w.take_completed(), Some(triple));
+        assert_eq!(w.take_completed_combo(), Some(triple));
     }
 
     #[test]
     fn triple_first_to_middle_expires_after_three_tenths_of_a_second() {
         let triple = ArtCombo::triple(ArtToken::Attack, ArtToken::Right, ArtToken::Jump);
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
 
         // Attack normally has a longer double-key window, but the triple
         // first -> middle stage is capped at 0.3s.
@@ -1332,14 +1354,13 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert!(w.take_completed().is_none());
-        assert!(!w.awaiting_third());
+        assert!(w.take_completed_combo().is_none());
     }
 
     #[test]
     fn triple_middle_to_tail_allows_one_second() {
         let triple = ArtCombo::triple(ArtToken::Attack, ArtToken::Right, ArtToken::Jump);
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
 
         w.tick_with(
             false,
@@ -1369,7 +1390,6 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert!(w.awaiting_third());
 
         // A 0.5s pause between the middle and tail key still fires.
         for _ in 0..30 {
@@ -1402,10 +1422,10 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert_eq!(w.take_completed(), Some(triple));
+        assert_eq!(w.take_completed_combo(), Some(triple));
 
         // Exactly one second (60 frames) after the middle key expires.
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
         w.tick_with(
             false,
             false,
@@ -1434,7 +1454,6 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert!(w.awaiting_third());
         for _ in 0..60 {
             w.tick_with(
                 false,
@@ -1465,14 +1484,13 @@ mod test {
             false,
             |combo| combo == triple,
         );
-        assert!(w.take_completed().is_none());
-        assert!(!w.awaiting_third());
+        assert!(w.take_completed_combo().is_none());
     }
 
     #[test]
     fn pair_requires_first_key_held_when_tail_is_pressed() {
         let pair = ArtCombo::pair(ArtToken::Up, ArtToken::Attack);
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
 
         w.tick_with(
             true,
@@ -1503,7 +1521,7 @@ mod test {
             false,
             |combo| combo == pair,
         );
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
 
         // With the first key still held, the same pair fires.
         w.tick_with(
@@ -1534,14 +1552,14 @@ mod test {
             false,
             |combo| combo == pair,
         );
-        assert_eq!(w.take_completed(), Some(pair));
+        assert_eq!(w.take_completed_combo(), Some(pair));
     }
 
     #[test]
     fn bound_pair_takes_priority_and_skips_third_key_same_frame() {
         let pair = ArtCombo::pair(ArtToken::Interact, ArtToken::Jump);
         let triple = ArtCombo::triple(ArtToken::Interact, ArtToken::Jump, ArtToken::Attack);
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
 
         // interact, jump and attack all get pressed on the same frame. The
         // interact+jump pair is configured, so the attack edge must not be
@@ -1560,14 +1578,14 @@ mod test {
             false,
             |combo| combo == pair || combo == triple,
         );
-        assert_eq!(w.take_completed(), Some(pair));
+        assert_eq!(w.take_completed_combo(), Some(pair));
     }
 
     #[test]
     fn triple_is_not_judged_after_pair_already_fired() {
         let pair = ArtCombo::pair(ArtToken::Interact, ArtToken::Interact);
         let triple = ArtCombo::triple(ArtToken::Interact, ArtToken::Interact, ArtToken::Attack);
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
 
         w.tick_with(
             false,
@@ -1611,7 +1629,7 @@ mod test {
             false,
             |combo| combo == pair || combo == triple,
         );
-        assert_eq!(w.take_completed(), Some(pair));
+        assert_eq!(w.take_completed_combo(), Some(pair));
         w.clear();
 
         // After the pair fired, a later attack edge starts a new sequence and
@@ -1630,26 +1648,26 @@ mod test {
             false,
             |combo| combo == pair || combo == triple,
         );
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
     }
 
     #[test]
     fn test_jump_sprint_crouch_tokens() {
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
         w.tick(
             false, false, false, false, false, false, false, false, true, false, false,
         );
         assert!(w.token_held(ArtToken::Jump));
-        assert!(w.take_completed().is_none());
+        assert!(w.take_completed_combo().is_none());
         w.tick(
             false, false, false, false, false, true, false, false, true, false, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Jump, ArtToken::Attack))
         );
 
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
         w.tick(
             false, false, false, false, false, false, false, false, false, true, false,
         );
@@ -1658,11 +1676,11 @@ mod test {
             false, false, false, false, false, true, false, false, false, true, false,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Sprint, ArtToken::Attack))
         );
 
-        let mut w = ArtComboWindow::new(Frames::standard(18));
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
         w.tick(
             false, false, false, false, false, false, false, false, false, false, true,
         );
@@ -1671,8 +1689,141 @@ mod test {
             false, false, false, false, false, true, false, false, false, false, true,
         );
         assert_eq!(
-            w.take_completed(),
+            w.take_completed_combo(),
             Some(ArtCombo::pair(ArtToken::Crouch, ArtToken::Attack))
+        );
+    }
+
+    // ---- unified table: prosthetic tokens and cross-category ordering ----
+
+    fn bound(tokens: &[ArtToken], kind: BindingKind) -> (u16, BindingKind) {
+        (pack_tokens(tokens), kind)
+    }
+
+    fn press(w: &mut ComboWindow, token: ArtToken, _held: u16, table: &[(u16, BindingKind)]) -> Option<u16> {
+        let lookup = |key: u16| table.iter().find(|(packed, _)| *packed == key).map(|(_, kind)| *kind);
+        w.push_and_match(token, lookup)
+    }
+
+    #[test]
+    fn bare_q_and_t_bindings_fire_immediately() {
+        let table = [
+            bound(&[ArtToken::ProstheticUse], BindingKind::Tool),
+            bound(&[ArtToken::ProstheticSwitch], BindingKind::Tool),
+        ];
+
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
+        w.begin_frame(ArtToken::ProstheticUse.bit());
+        assert_eq!(
+            press(&mut w, ArtToken::ProstheticUse, ArtToken::ProstheticUse.bit(), &table),
+            Some(pack_tokens(&[ArtToken::ProstheticUse]))
+        );
+
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
+        w.begin_frame(ArtToken::ProstheticSwitch.bit());
+        assert_eq!(
+            press(
+                &mut w,
+                ArtToken::ProstheticSwitch,
+                ArtToken::ProstheticSwitch.bit(),
+                &table
+            ),
+            Some(pack_tokens(&[ArtToken::ProstheticSwitch]))
+        );
+    }
+
+    #[test]
+    fn direction_then_t_prefers_the_bound_pair_over_the_bare_key() {
+        let table = [
+            bound(&[ArtToken::Up, ArtToken::ProstheticUse], BindingKind::Tool),
+            bound(&[ArtToken::ProstheticUse], BindingKind::Tool),
+        ];
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
+
+        let up_held = ArtToken::Up.bit();
+        w.begin_frame(up_held);
+        assert_eq!(press(&mut w, ArtToken::Up, up_held, &table), None);
+
+        let both = up_held | ArtToken::ProstheticUse.bit();
+        w.begin_frame(both);
+        assert_eq!(
+            press(&mut w, ArtToken::ProstheticUse, both, &table),
+            Some(pack_tokens(&[ArtToken::Up, ArtToken::ProstheticUse]))
+        );
+    }
+
+    #[test]
+    fn tool_pair_uses_the_tool_window_not_the_art_window() {
+        // Art window for `l`-first pairs is 42 frames; the tool window is 6.
+        let table = [bound(&[ArtToken::Attack, ArtToken::ProstheticUse], BindingKind::Tool)];
+        let mut w = ComboWindow::new(Frames::standard(42), Frames::standard(6));
+
+        let attack_held = ArtToken::Attack.bit();
+        w.begin_frame(attack_held);
+        assert_eq!(press(&mut w, ArtToken::Attack, attack_held, &table), None);
+        for _ in 0..10 {
+            w.begin_frame(attack_held);
+        }
+        let both = attack_held | ArtToken::ProstheticUse.bit();
+        w.begin_frame(both);
+        assert_eq!(press(&mut w, ArtToken::ProstheticUse, both, &table), None);
+    }
+
+    #[test]
+    fn tool_triple_requires_the_hold_chain() {
+        let table = [bound(
+            &[ArtToken::Up, ArtToken::Right, ArtToken::ProstheticUse],
+            BindingKind::Tool,
+        )];
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
+
+        w.begin_frame(ArtToken::Up.bit());
+        press(&mut w, ArtToken::Up, ArtToken::Up.bit(), &table);
+        let up_right = ArtToken::Up.bit() | ArtToken::Right.bit();
+        w.begin_frame(up_right);
+        press(&mut w, ArtToken::Right, up_right, &table);
+
+        // Up released before the tail: the triple must not fire.
+        let right_use = ArtToken::Right.bit() | ArtToken::ProstheticUse.bit();
+        w.begin_frame(right_use);
+        assert_eq!(press(&mut w, ArtToken::ProstheticUse, right_use, &table), None);
+
+        // With the whole chain held it fires.
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
+        w.begin_frame(ArtToken::Up.bit());
+        press(&mut w, ArtToken::Up, ArtToken::Up.bit(), &table);
+        w.begin_frame(up_right);
+        press(&mut w, ArtToken::Right, up_right, &table);
+        let all = up_right | ArtToken::ProstheticUse.bit();
+        w.begin_frame(all);
+        assert_eq!(
+            press(&mut w, ArtToken::ProstheticUse, all, &table),
+            Some(pack_tokens(&[ArtToken::Up, ArtToken::Right, ArtToken::ProstheticUse]))
+        );
+    }
+
+    #[test]
+    fn cross_category_longest_suffix_wins() {
+        // Art triple `r+↑+l` vs tool pair `↑+l` on the same tail.
+        let table = [
+            bound(&[ArtToken::Block, ArtToken::Up, ArtToken::Attack], BindingKind::Art),
+            bound(&[ArtToken::Up, ArtToken::Attack], BindingKind::Tool),
+        ];
+        let mut w = ComboWindow::new(Frames::standard(18), Frames::standard(18));
+
+        let block = ArtToken::Block.bit();
+        w.begin_frame(block);
+        assert_eq!(press(&mut w, ArtToken::Block, block, &table), None);
+
+        let block_up = block | ArtToken::Up.bit();
+        w.begin_frame(block_up);
+        assert_eq!(press(&mut w, ArtToken::Up, block_up, &table), None);
+
+        let all = block_up | ArtToken::Attack.bit();
+        w.begin_frame(all);
+        assert_eq!(
+            press(&mut w, ArtToken::Attack, all, &table),
+            Some(pack_tokens(&[ArtToken::Block, ArtToken::Up, ArtToken::Attack]))
         );
     }
 }

@@ -10,8 +10,8 @@ use anyhow::{Context, Result, anyhow};
 use crate::binding_validation::{BindingValidationError, validate_scheme, validate_scheme_set};
 
 use crate::{
-    config::{Config, ToolCombo, ToolCombo3, ToolFirst, ToolTail},
-    input::{ArtCombo, ArtToken},
+    config::{Config, Release, ToolFirst, ToolTail},
+    input::{ArtToken, pack_tokens},
 };
 
 pub const KEYBIND_FILE: &str = "battle_instinct_keybinds.json";
@@ -75,23 +75,6 @@ impl KeyToken {
         matches!(self, KeyToken::ProstheticUse | KeyToken::ProstheticSwitch)
     }
 
-    pub fn to_art(self) -> Option<ArtToken> {
-        Some(match self {
-            KeyToken::Up => ArtToken::Up,
-            KeyToken::Right => ArtToken::Right,
-            KeyToken::Down => ArtToken::Down,
-            KeyToken::Left => ArtToken::Left,
-            KeyToken::Block => ArtToken::Block,
-            KeyToken::Attack => ArtToken::Attack,
-            KeyToken::Interact => ArtToken::Interact,
-            KeyToken::Grapple => ArtToken::Grapple,
-            KeyToken::Jump => ArtToken::Jump,
-            KeyToken::Sprint => ArtToken::Sprint,
-            KeyToken::Crouch => ArtToken::Crouch,
-            KeyToken::ProstheticUse | KeyToken::ProstheticSwitch => return None,
-        })
-    }
-
     pub fn to_tool_first(self) -> Option<ToolFirst> {
         Some(match self {
             KeyToken::Up => ToolFirst::Up,
@@ -122,6 +105,24 @@ impl KeyToken {
             KeyToken::Sprint => ToolTail::Sprint,
             KeyToken::Crouch => ToolTail::Crouch,
             KeyToken::Up | KeyToken::Right | KeyToken::Down | KeyToken::Left => return None,
+        })
+    }
+
+    pub fn to_combo_token(self) -> Option<ArtToken> {
+        Some(match self {
+            KeyToken::Up => ArtToken::Up,
+            KeyToken::Right => ArtToken::Right,
+            KeyToken::Down => ArtToken::Down,
+            KeyToken::Left => ArtToken::Left,
+            KeyToken::Block => ArtToken::Block,
+            KeyToken::Attack => ArtToken::Attack,
+            KeyToken::Interact => ArtToken::Interact,
+            KeyToken::Grapple => ArtToken::Grapple,
+            KeyToken::Jump => ArtToken::Jump,
+            KeyToken::Sprint => ArtToken::Sprint,
+            KeyToken::Crouch => ArtToken::Crouch,
+            KeyToken::ProstheticUse => ArtToken::ProstheticUse,
+            KeyToken::ProstheticSwitch => ArtToken::ProstheticSwitch,
         })
     }
 
@@ -573,9 +574,7 @@ pub fn load_effective_config_from_text(cfg_path: &Path, text: &str) -> Result<Co
 pub fn apply_to_config(config: &mut Config, ui: &UiBindings) -> Result<()> {
     let managed_uids: HashSet<u32> = ui.entries.keys().chain(ui.disabled.iter()).copied().collect();
     for uid in managed_uids {
-        config.arts.retain(|_, value| *value != uid);
-        config.tools.retain(|_, value| *value != uid);
-        config.tools3.retain(|_, value| *value != uid);
+        config.combos.retain(|release| release.uid() != uid);
         if config.tool_on_t == Some(uid) {
             config.tool_on_t = None;
         }
@@ -588,78 +587,41 @@ pub fn apply_to_config(config: &mut Config, ui: &UiBindings) -> Result<()> {
         config.tool_multi_lock_secs.insert(*uid, *ms as f32 / 1000.0);
     }
 
-    let mut seen = HashMap::<Vec<KeyToken>, u32>::new();
+    // One unified table for both categories: combat arts and prosthetics can
+    // never share a key sequence, so an insert that returns another UID is a
+    // real conflict (it replaces the old `seen` map).
     for (uid, schemes) in &ui.entries {
         if ui.disabled.contains(uid) {
             continue;
         }
         validate_scheme_set(&[], *uid, schemes).map_err(|error| anyhow!("UID {uid}: {error}"))?;
+        let category = category_for_uid(*uid).ok_or_else(|| anyhow!("非法 UID {uid}"))?;
         for keys in schemes {
-            if let Some(previous) = seen.insert(keys.clone(), *uid) {
-                return Err(anyhow!("键位方案冲突：UID {previous} 和 UID {uid} 都使用了 {keys:?}"));
+            let mut tokens = Vec::with_capacity(keys.len());
+            for key in keys {
+                tokens.push(key.to_combo_token().ok_or_else(|| anyhow!("非法键位 {key:?}"))?);
             }
-
-            match category_for_uid(*uid) {
-                Some(BindingCategory::CombatArt) => {
-                    let first = keys[0].to_art().ok_or_else(|| anyhow!("非法招式首键"))?;
-                    let second = keys[1].to_art().ok_or_else(|| anyhow!("非法招式第二键"))?;
-                    let combo = match keys.get(2) {
-                        Some(third) => {
-                            ArtCombo::triple(first, second, third.to_art().ok_or_else(|| anyhow!("非法招式第三键"))?)
-                        }
-                        None => ArtCombo::pair(first, second),
-                    };
-                    if config.arts.insert(combo, *uid).is_some_and(|previous| previous != *uid) {
-                        return Err(anyhow!("招式键位冲突"));
-                    }
+            let packed = pack_tokens(&tokens);
+            let release = match category {
+                BindingCategory::CombatArt => Release::Art(*uid),
+                BindingCategory::Prosthetic => Release::Tool(*uid),
+            };
+            if let Some(previous) = config.combos.insert(packed, release) {
+                if previous.uid() != *uid {
+                    return Err(anyhow!(
+                        "键位方案冲突：UID {} 和 UID {uid} 都使用了 {keys:?}",
+                        previous.uid()
+                    ));
                 }
-                Some(BindingCategory::Prosthetic) => {
-                    if keys.len() == 1 {
-                        match keys[0] {
-                            KeyToken::ProstheticUse => {
-                                if config.tool_on_t.is_some_and(|previous| previous != *uid) {
-                                    return Err(anyhow!("忍具键冲突"));
-                                }
-                                config.tool_on_t = Some(*uid);
-                            }
-                            KeyToken::ProstheticSwitch => {
-                                if config.tool_on_q.is_some_and(|previous| previous != *uid) {
-                                    return Err(anyhow!("忍具切换键冲突"));
-                                }
-                                config.tool_on_q = Some(*uid);
-                            }
-                            _ => return Err(anyhow!("单键忍具只能使用忍具键/忍具切换键")),
-                        }
-                    } else if keys.len() == 2 {
-                        let first = keys[0]
-                            .to_tool_first()
-                            .ok_or_else(|| anyhow!("忍具键/忍具切换键只能作为尾键"))?;
-                        let tail = keys[1].to_tool_tail().ok_or_else(|| anyhow!("忍具尾键不支持该键位"))?;
-                        let combo = ToolCombo { first, tail };
-                        if config
-                            .tools
-                            .insert(combo, *uid)
-                            .is_some_and(|previous| previous != *uid)
-                        {
-                            return Err(anyhow!("忍具键位冲突"));
-                        }
-                    } else {
-                        let first = keys[0]
-                            .to_tool_first()
-                            .ok_or_else(|| anyhow!("忍具键/忍具切换键只能作为尾键"))?;
-                        let middle = keys[1].to_tool_first().ok_or_else(|| anyhow!("忍具中键不支持该键位"))?;
-                        let tail = keys[2].to_tool_tail().ok_or_else(|| anyhow!("忍具尾键不支持该键位"))?;
-                        let combo = ToolCombo3 { first, middle, tail };
-                        if config
-                            .tools3
-                            .insert(combo, *uid)
-                            .is_some_and(|previous| previous != *uid)
-                        {
-                            return Err(anyhow!("忍具键位冲突"));
-                        }
-                    }
+            }
+            // Bare `q`/`t` keep their dedicated fields: the bare-`t` tool is the
+            // return-to-default target and both drive the multi-hit refresh.
+            if category == BindingCategory::Prosthetic && keys.len() == 1 {
+                match keys[0] {
+                    KeyToken::ProstheticUse => config.tool_on_t = Some(*uid),
+                    KeyToken::ProstheticSwitch => config.tool_on_q = Some(*uid),
+                    _ => {}
                 }
-                None => return Err(anyhow!("非法 UID {uid}")),
             }
         }
     }
@@ -1000,12 +962,12 @@ mod tests {
         let mut effective = Config::open(&cfg).unwrap();
         apply_to_config(&mut effective, &ui).unwrap();
         assert_eq!(
-            effective.art(ArtCombo::pair(ArtToken::Interact, ArtToken::Interact)),
-            Some(5200)
+            effective.resolve(pack_tokens(&[ArtToken::Interact, ArtToken::Interact])),
+            Some(Release::Art(5200))
         );
         assert_eq!(
-            effective.art(ArtCombo::pair(ArtToken::Up, ArtToken::Attack)),
-            Some(7100)
+            effective.resolve(pack_tokens(&[ArtToken::Up, ArtToken::Attack])),
+            Some(Release::Art(7100))
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1023,12 +985,12 @@ mod tests {
 
         let config = load_effective_config(&cfg).unwrap();
         assert_eq!(
-            config.art(ArtCombo::pair(ArtToken::Interact, ArtToken::Attack)),
-            Some(5200)
+            config.resolve(pack_tokens(&[ArtToken::Interact, ArtToken::Attack])),
+            Some(Release::Art(5200))
         );
         assert!(
             config
-                .art(ArtCombo::pair(ArtToken::Interact, ArtToken::Interact))
+                .resolve(pack_tokens(&[ArtToken::Interact, ArtToken::Interact]))
                 .is_none()
         );
         assert_eq!(config.tool_on_t, None);
@@ -1044,8 +1006,8 @@ mod tests {
         ui.entries.insert(70500, vec![vec![KeyToken::ProstheticSwitch]]);
         apply_to_config(&mut config, &ui).unwrap();
         assert_eq!(
-            config.art(ArtCombo::pair(ArtToken::Interact, ArtToken::Attack)),
-            Some(7100)
+            config.resolve(pack_tokens(&[ArtToken::Interact, ArtToken::Attack])),
+            Some(Release::Art(7100))
         );
         assert_eq!(config.tool_on_q, Some(70500));
     }
@@ -1058,8 +1020,8 @@ mod tests {
             .insert(7700, vec![vec![KeyToken::Block, KeyToken::Attack, KeyToken::Interact]]);
         apply_to_config(&mut config, &ui).unwrap();
         assert_eq!(
-            config.art(ArtCombo::triple(ArtToken::Block, ArtToken::Attack, ArtToken::Interact)),
-            Some(7700)
+            config.resolve(pack_tokens(&[ArtToken::Block, ArtToken::Attack, ArtToken::Interact,])),
+            Some(Release::Art(7700))
         );
 
         let snapshot = BindingSnapshot::from_config(Path::new("__missing_cfg__"), &config, &ui);
@@ -1081,10 +1043,13 @@ mod tests {
             ],
         );
         apply_to_config(&mut config, &ui).unwrap();
-        assert_eq!(config.art(ArtCombo::pair(ArtToken::Jump, ArtToken::Crouch)), Some(7100));
         assert_eq!(
-            config.art(ArtCombo::pair(ArtToken::Block, ArtToken::Attack)),
-            Some(7100)
+            config.resolve(pack_tokens(&[ArtToken::Jump, ArtToken::Crouch])),
+            Some(Release::Art(7100))
+        );
+        assert_eq!(
+            config.resolve(pack_tokens(&[ArtToken::Block, ArtToken::Attack])),
+            Some(Release::Art(7100))
         );
     }
 
@@ -1098,12 +1063,12 @@ mod tests {
         );
         apply_to_config(&mut config, &ui).unwrap();
         assert_eq!(
-            config.tool3(ToolCombo3 {
-                first: ToolFirst::Up,
-                middle: ToolFirst::Block,
-                tail: ToolTail::Switch,
-            }),
-            Some(75300)
+            config.resolve(pack_tokens(&[
+                ArtToken::Up,
+                ArtToken::Block,
+                ArtToken::ProstheticSwitch,
+            ])),
+            Some(Release::Tool(75300))
         );
 
         let snapshot = BindingSnapshot::from_config(Path::new("__missing_cfg__"), &config, &ui);
@@ -1127,11 +1092,8 @@ mod tests {
         apply_to_config(&mut config, &ui).unwrap();
         assert_eq!(config.tool_on_t, Some(70500));
         assert_eq!(
-            config.tool(ToolCombo {
-                first: ToolFirst::Up,
-                tail: ToolTail::Use
-            }),
-            Some(70500)
+            config.resolve(pack_tokens(&[ArtToken::Up, ArtToken::ProstheticUse])),
+            Some(Release::Tool(70500))
         );
     }
 
@@ -1158,14 +1120,35 @@ mod tests {
 
         let mut config = Config::default();
         apply_to_config(&mut config, &ui).unwrap();
-        assert_eq!(config.art(ArtCombo::pair(ArtToken::Jump, ArtToken::Crouch)), Some(5100));
         assert_eq!(
-            config.tool(ToolCombo {
-                first: ToolFirst::Sprint,
-                tail: ToolTail::Use
-            }),
-            Some(70500)
+            config.resolve(pack_tokens(&[ArtToken::Jump, ArtToken::Crouch])),
+            Some(Release::Art(5100))
         );
+        assert_eq!(
+            config.resolve(pack_tokens(&[ArtToken::Sprint, ArtToken::ProstheticUse])),
+            Some(Release::Tool(70500))
+        );
+    }
+
+    /// The shipped keybind preset must survive the unified table: every scheme
+    /// resolves back to the UID that declared it. This is the real-world guard
+    /// for 3-key prosthetic/art schemes and the bare `q`/`t` bindings.
+    #[test]
+    fn bundled_preset_loads_through_the_unified_table() {
+        let ui = UiBindings::parse(include_str!("../dist/zh/battle_instinct_keybinds.json2")).unwrap();
+        let mut config = Config::default();
+        apply_to_config(&mut config, &ui).unwrap();
+        assert!(config.combos.len() > 20);
+
+        for (uid, schemes) in &ui.entries {
+            for keys in schemes {
+                let tokens: Vec<ArtToken> = keys.iter().map(|key| key.to_combo_token().unwrap()).collect();
+                let resolved = config.resolve(pack_tokens(&tokens)).expect("preset scheme must be bound");
+                assert_eq!(resolved.uid(), *uid, "scheme {keys:?} resolved to the wrong UID");
+            }
+        }
+        assert_eq!(config.tool_on_t, Some(70500));
+        assert_eq!(config.tool_on_q, Some(74100));
     }
 
     #[test]
@@ -1251,7 +1234,7 @@ mod tests {
 
         let mut effective = Config::open(&cfg).unwrap();
         apply_to_config(&mut effective, &ui).unwrap();
-        assert!(!effective.arts.values().any(|uid| *uid == 7100));
+        assert!(!effective.combos.values().any(|release| release.uid() == 7100));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

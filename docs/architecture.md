@@ -32,7 +32,7 @@
 
 ## 帧路径优化（第二轮）
 
-- `ActionFrame` 每帧只从输入读取一次，统一计算 11 个 token 的 `held/pressed`；`ArtComboWindow` 和 `ProstheticState` 共用，不再各自维护一套边沿状态。
+- `ActionFrame` 每帧只从输入读取一次，统一计算 13 个 token（11 个普通键 + q/t）的 `held/pressed`；`ComboWindow` 和 `ProstheticState` 共用，不再各自维护一套边沿状态。
 - `InventorySnapshot` 增加无锁原子镜像：`Emblem::tick` 不再每帧获取库存互斥锁；伤害路径的纸人库存读取也走原子快照。
 - 未连接手柄时，`gilrs` 只每 500ms 探测一次重连，不再每帧泵 HID 事件。
 - Overlay renderer 初始化失败后设置 `RENDERER_FAILED`，避免每次 Present 重试 D3DCompile；`ResizeBuffers` 或打开 UI 时允许重试。
@@ -41,18 +41,30 @@
 ## 第三轮：上游输入/配置/初始化迁移
 
 - `DirectionBuffer` 移植上游摇杆阈值：`0.85` 普通、`0.4` 反向弹、`0.9` 旋转，并保留 neutral 状态，避免摇杆漂移产生伪方向边沿。
-- `ComboTable<K,T>` 以 8-bit 索引的固定数组替代 `HashMap<ArtCombo/ToolCombo, UID>`，按组合直接查表，不再扫描全部绑定。瞬发武技已彻底移除。
+- 键位表曾是 `ComboTable<K,T>`（arts/tools/tools3 三张 8-bit 索引固定数组）。第五轮已换成一张统一表，见下。
 - 忍具已装备在其他槽位时，优先调用原生 `set_equipped_prosthetic` 激活该槽，而不是交换背包行。
 - `game.rs` 统一 `resolve_pointer_chain`，并缓存 PlayerIns / SprjChrDataModule，菜单关闭时失效。
 - 启动阶段只读取/解析一次 `battle_instinct.cfg`，同一份文本传给 Emblem/Flow/PaperGuard。
 - 键位不再由 cfg 提供：唯一来源是 `battle_instinct_keybinds.json`；缺失时新建空 JSON，之后始终复用玩家 JSON。发布包不自带键位预设，也不会自动导入任何预设；玩家自行改名的键位文件才会被读取。
 - Overlay 缓存 swap-chain 尺寸和编译后的 shader bytecode，ResizeBuffers 重建 renderer 时不再重复 `D3DCompile`。
 
+## 第五轮：统一搓招匹配（3 步被动匹配）
+
+- `input::ComboWindow` 取代 `ArtComboWindow`：只保存最近 3 个按键（4 bit/键打包进 `u16`）与各自的按下帧号，不再保存"匹配进度"状态机。
+- 每次按键边沿按长度 3 → 2 → 1 依次匹配**以本次按键结尾的连续后缀**，第一个"已绑定 + 上游键按住 + 分段窗口通过"的候选立即触发；未命中不消费任何历史，尾键自然成为下一轮首键。
+- 无主动过期：`begin_frame` 只做一次 `now += 1`，窗口用按下时间戳懒判定。
+- `config::ComboBindings` 是一张 4096 槽统一表（13 token × 4 bit × 3 位），值 `Release::{Art,Tool}`；招式和忍具共用，键位唯一性由插入冲突检测保证。内存从 arts/tools/tools3 三张表约 66 KB 降到 32 KB。
+- `Config::kind(key)` 只用于选窗口：忍具两键用 cfg 的 `忍具触发时限`，招式两键沿用 l/ r / e、f 各自的窗口；三键窗口两侧一致（0.3s + 1s）。
+- `awaiting_*` 由配置期预计算的前缀掩码（`prefix1` 位图 + `prefix2` 144 位图）判定，O(1) 位运算，不再有"有 first 就算待续"的结构性误判。
+- `ProstheticState` 去掉 `tool_first/tool_middle` 及其 age、`classify_tool_tail` 等匹配代码，只保留槽位、多段锁、回默认、USE 注入；匹配结果由 `core.rs` 派发到 `arm_tool`。
+- 跨类别优先级由"忍具先处理"变为"最长后缀优先"；同一串键仍不可能同时属于两类（`apply_to_config` 冲突检测）。
+
+
 ## 第四轮：帧率自适应计时
 
 - `frame.rs` 的 `Frames::actual_at()` 改为 `u32` 运算并饱和，避免 `240` 帧 @ 300fps 这类长计时溢出 `u16`；`as_actual()` 统一四舍五入。
 - `Framerate` 不再在 30 个采样后永久冻结：每 60 帧继续采样，并跳过 `> max(3 × 预期, 2s)` 的暂停/加载窗口，支持游戏中途开关 FPS 解锁。
-- 玩家感知窗口全部按当前 FPS 缩放：`ArtComboWindow` 的 18/18/42 帧、三键中键→尾键 60 帧、`rl` 窗口、忍具两键窗口、排队延迟、忍具多段锁、心流持续时间。
+- 玩家感知窗口全部按当前 FPS 缩放：`ComboWindow` 的 18/18/42 帧、三键中键→尾键 60 帧、rl 窗口与忍具两键窗口、排队延迟、忍具多段锁、心流持续时间。
 - 注入类帧数（`BLOCK_INJECTION_DURATION`、`ATTACK_SUPRESSION_DURATION`、`PROSTHETIC_SUPPRESSION_DURATION`、`tool_min_use`）保持游戏原生帧，不做墙钟缩放，与上游 `dec32/sekiro-battle-instinct` 一致。
 - 配置中的 `*_frames` 字段仍按 60fps 存储；`Config::rl_window()/tool_window()/art_queue_delay()/tool_lock()` 返回 `Frames`，在计时器启动时再换算，避免启动阶段采样器尚未就绪时把窗口锁死在 60fps。
 

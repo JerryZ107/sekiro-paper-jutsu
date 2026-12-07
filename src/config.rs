@@ -3,7 +3,7 @@ use std::{collections::HashMap, fs, io, path::Path};
 use crate::{
     frame::Frames,
     game::UID,
-    input::{ArtCombo, ComboKey, ComboTable},
+    input::{BindingKind, unpack_tokens},
 };
 
 /// Tail key of a prosthetic combo: `q`/`t`, or `r`/`l`/`e`/`f`.
@@ -40,69 +40,107 @@ pub enum ToolFirst {
     Switch,
 }
 
-impl ToolFirst {}
-
-/// First key (dir / r / l / e / f / q) + tail (`q` / `t`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ToolCombo {
-    pub first: ToolFirst,
-    pub tail: ToolTail,
+/// What a bound key sequence releases.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Release {
+    /// Combat art: equip the art slot, then inject BLOCK+ATTACK.
+    Art(UID),
+    /// Prosthetic tool: equip/activate the tool, then inject USE_PROSTHETIC.
+    Tool(UID),
 }
 
-/// Three-key prosthetic sequence: first → middle → tail.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ToolCombo3 {
-    pub first: ToolFirst,
-    pub middle: ToolFirst,
-    pub tail: ToolTail,
-}
-
-impl ToolFirst {
+impl Release {
     #[inline(always)]
-    pub const fn index(self) -> u8 {
+    pub fn uid(self) -> UID {
         match self {
-            ToolFirst::Up => 1,
-            ToolFirst::Right => 2,
-            ToolFirst::Down => 3,
-            ToolFirst::Left => 4,
-            ToolFirst::Block => 5,
-            ToolFirst::Attack => 6,
-            ToolFirst::Interact => 7,
-            ToolFirst::Grapple => 8,
-            ToolFirst::Jump => 9,
-            ToolFirst::Sprint => 10,
-            ToolFirst::Crouch => 11,
-            ToolFirst::Switch => 12,
+            Release::Art(uid) | Release::Tool(uid) => uid,
         }
     }
 }
 
-impl ToolTail {
-    #[inline(always)]
-    pub const fn index(self) -> u8 {
-        match self {
-            ToolTail::Switch => 1,
-            ToolTail::Use => 2,
-            ToolTail::Block => 3,
-            ToolTail::Attack => 4,
-            ToolTail::Interact => 5,
-            ToolTail::Grapple => 6,
-            ToolTail::Jump => 7,
-            ToolTail::Sprint => 8,
-            ToolTail::Crouch => 9,
+/// Total slots for the unified binding table: three 4-bit token nibbles.
+pub const COMBO_SLOTS: usize = 16 * 16 * 16;
+
+/// One fixed table for combat-art and prosthetic bindings.
+///
+/// The key is the packed token sequence ([`crate::input::pack_tokens`]): one
+/// nibble for a bare `q`/`t` binding, two for a pair, three for a triple, and
+/// the ranges never overlap. Combat arts and prosthetics share the table, so a
+/// single lookup per candidate length covers both categories.
+#[derive(Clone)]
+pub struct ComboBindings {
+    entries: [Option<Release>; COMBO_SLOTS],
+}
+
+impl Default for ComboBindings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ComboBindings {
+    pub fn new() -> Self {
+        ComboBindings {
+            entries: [None; COMBO_SLOTS],
         }
     }
-}
 
-impl ComboKey for ToolCombo {
-    fn index(self) -> usize {
-        ((self.first.index() as usize) << 4) | self.tail.index() as usize
+    #[inline(always)]
+    pub fn get(&self, key: u16) -> Option<Release> {
+        self.entries[key as usize]
     }
-}
 
-impl ComboKey for ToolCombo3 {
-    fn index(self) -> usize {
-        ((self.first.index() as usize) << 8) | ((self.middle.index() as usize) << 4) | self.tail.index() as usize
+    pub fn insert(&mut self, key: u16, release: Release) -> Option<Release> {
+        self.entries[key as usize].replace(release)
+    }
+
+    pub fn retain<F: FnMut(Release) -> bool>(&mut self, mut keep: F) {
+        for entry in &mut self.entries {
+            if let Some(release) = *entry {
+                if !keep(release) {
+                    *entry = None;
+                }
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u16, Release)> + '_ {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(key, entry)| entry.map(|release| (key as u16, release)))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = Release> + '_ {
+        self.entries.iter().filter_map(|entry| *entry)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.iter().filter(|entry| entry.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(Option::is_none)
+    }
+
+    /// Config-time masks for the matcher's pending predicates: tokens that can
+    /// start a 2+ key binding, and the `(first, second)` pairs of three-key
+    /// bindings. Rebuilt whenever the effective table changes.
+    pub fn prefix_masks(&self) -> (u16, [u64; 3]) {
+        let mut prefix1 = 0u16;
+        let mut prefix2 = [0u64; 3];
+        for (key, _) in self.iter() {
+            let (tokens, len) = unpack_tokens(key);
+            if len < 2 {
+                continue;
+            }
+            prefix1 |= 1u16 << (tokens[0] - 1);
+            if len >= 3 {
+                let index = (tokens[0] as usize - 1) * 13 + (tokens[1] as usize - 1);
+                prefix2[index / 64] |= 1u64 << (index % 64);
+            }
+        }
+        (prefix1, prefix2)
     }
 }
 
@@ -135,17 +173,10 @@ pub fn tool_multi_lock_secs_to_frames(secs: f32) -> u16 {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
-    /// Combat arts keyed by two- or three-token r/l/e/f + direction combos
-    /// (or empty for ∅).
-    pub arts: ComboTable<ArtCombo, UID>,
-    /// Two-key prosthetic binds: (↑↓←→|r|l|e|f|q) then a tail key.
-    pub tools: ComboTable<ToolCombo, UID>,
-    /// Three-key prosthetic binds: first → middle → tail. First → middle
-    /// uses the configured 0.3s window; middle → tail allows 1s. All upstream
-    /// keys must stay held when the tail is pressed.
-    pub tools3: ComboTable<ToolCombo3, UID>,
+    /// Unified two- and three-key bindings (combat arts and prosthetics).
+    pub combos: ComboBindings,
     /// Unique bare-`t` prosthetic (default after other tools are released).
     pub tool_on_t: Option<UID>,
     /// Unique bare-`q` prosthetic (same fire style as bare `t`; does not become return-default).
@@ -168,16 +199,26 @@ impl Config {
         Ok(fs::read_to_string(path)?.into())
     }
 
-    pub fn art(&self, combo: ArtCombo) -> Option<UID> {
-        self.arts.get(&combo).copied()
+    /// Binding for a packed key sequence; `None` = unbound.
+    #[inline(always)]
+    pub fn resolve(&self, key: u16) -> Option<Release> {
+        self.combos.get(key)
     }
 
-    pub fn tool(&self, combo: ToolCombo) -> Option<UID> {
-        self.tools.get(&combo).copied()
+    /// Release kind of a packed key; None = unbound. The matcher uses it to
+    /// pick the two-key window (prosthetic tool window vs. combat-art window).
+    #[inline(always)]
+    pub fn kind(&self, key: u16) -> Option<BindingKind> {
+        self.combos.get(key).map(|release| match release {
+            Release::Art(_) => BindingKind::Art,
+            Release::Tool(_) => BindingKind::Tool,
+        })
     }
 
-    pub fn tool3(&self, combo: ToolCombo3) -> Option<UID> {
-        self.tools3.get(&combo).copied()
+    /// Insert one binding; returns the previous binding for the same sequence.
+    #[cfg(test)]
+    pub fn bind(&mut self, key: u16, release: Release) -> Option<Release> {
+        self.combos.insert(key, release)
     }
 
     /// The cfg fields below are stored as 60 fps frame budgets. These
@@ -219,9 +260,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            arts: ComboTable::new(),
-            tools: ComboTable::new(),
-            tools3: ComboTable::new(),
+            combos: ComboBindings::new(),
             tool_on_t: None,
             tool_on_q: None,
             rl_combo_max_age: rl_window_secs_to_frames(DEFAULT_RL_WINDOW_SECS),
@@ -297,7 +336,12 @@ fn parse_window_secs_comment(line: &str, keys: &[&str], allow_zero: bool) -> Opt
 
 #[cfg(test)]
 mod test {
-    use crate::config::{Config, rl_window_secs_to_frames};
+    use crate::config::{Config, Release, rl_window_secs_to_frames};
+    use crate::input::{ArtToken, pack_tokens};
+
+    fn key(tokens: &[ArtToken]) -> u16 {
+        pack_tokens(tokens)
+    }
 
     #[test]
     fn test_boot_console_comment() {
@@ -355,11 +399,66 @@ mod test {
             "70500 Lazulite Shuriken          t-0.5s\n",
             "75300 Lazulite Sabimaru          ↑rq\n",
         ));
-        assert!(config.arts.is_empty());
-        assert!(config.tools.is_empty());
-        assert!(config.tools3.is_empty());
+        assert!(config.combos.is_empty());
         assert_eq!(config.tool_on_t, None);
         assert_eq!(config.tool_on_q, None);
         assert!(config.tool_multi_lock_secs.is_empty());
+    }
+
+    #[test]
+    fn unified_table_resolves_art_and_tool_sequences() {
+        let mut config = Config::default();
+        let rl = key(&[ArtToken::Block, ArtToken::Attack]);
+        let up_t = key(&[ArtToken::Up, ArtToken::ProstheticUse]);
+        let ee = key(&[ArtToken::Interact, ArtToken::Interact]);
+        let up_r_t = key(&[ArtToken::Up, ArtToken::Right, ArtToken::ProstheticUse]);
+
+        assert_eq!(config.bind(rl, Release::Art(7100)), None);
+        assert_eq!(config.bind(up_t, Release::Tool(78400)), None);
+        assert_eq!(config.bind(ee, Release::Art(5300)), None);
+        assert_eq!(config.bind(up_r_t, Release::Tool(75300)), None);
+
+        assert_eq!(config.resolve(rl), Some(Release::Art(7100)));
+        assert_eq!(config.resolve(up_t), Some(Release::Tool(78400)));
+        assert_eq!(config.resolve(ee), Some(Release::Art(5300)));
+        assert_eq!(config.resolve(up_r_t), Some(Release::Tool(75300)));
+        assert_eq!(config.combos.len(), 4);
+    }
+
+    #[test]
+    fn key_packing_keeps_lengths_unambiguous() {
+        // 1-key, 2-key and 3-key ranges never overlap.
+        let one = key(&[ArtToken::ProstheticUse]);
+        let two = key(&[ArtToken::Up, ArtToken::ProstheticUse]);
+        let three = key(&[ArtToken::Up, ArtToken::Right, ArtToken::ProstheticUse]);
+        assert!(one <= 0x000F);
+        assert!((0x0010..=0x00FF).contains(&two));
+        assert!((0x0100..=0x0FFF).contains(&three));
+    }
+
+    #[test]
+    fn prefix_masks_cover_pending_sequences_only() {
+        let mut config = Config::default();
+        let rl = key(&[ArtToken::Block, ArtToken::Attack]);
+        let up_r_t = key(&[ArtToken::Up, ArtToken::Right, ArtToken::ProstheticUse]);
+        let bare_t = key(&[ArtToken::ProstheticUse]);
+
+        config.bind(rl, Release::Art(7700));
+        config.bind(up_r_t, Release::Tool(75300));
+        config.bind(bare_t, Release::Tool(76000));
+
+        let (prefix1, prefix2) = config.combos.prefix_masks();
+        assert_ne!(prefix1 & ArtToken::Block.bit(), 0);
+        assert_ne!(prefix1 & ArtToken::Up.bit(), 0);
+        // A bare 1-key binding must not create a pending first key.
+        assert_eq!(prefix1 & ArtToken::ProstheticUse.bit(), 0);
+        let index = (ArtToken::Up.index() as usize - 1) * 13 + (ArtToken::Right.index() as usize - 1);
+        assert_ne!(prefix2[index / 64] & (1u64 << (index % 64)), 0);
+    }
+
+    #[test]
+    fn release_reports_its_uid() {
+        assert_eq!(Release::Art(7100).uid(), 7100);
+        assert_eq!(Release::Tool(78400).uid(), 78400);
     }
 }
