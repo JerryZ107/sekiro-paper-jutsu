@@ -45,7 +45,7 @@
 - 忍具已装备在其他槽位时，优先调用原生 `set_equipped_prosthetic` 激活该槽，而不是交换背包行。
 - `game.rs` 统一 `resolve_pointer_chain`，并缓存 PlayerIns / SprjChrDataModule，菜单关闭时失效。
 - 启动阶段只读取/解析一次 `battle_instinct.cfg`，同一份文本传给 Emblem/Flow/PaperGuard。
-- 键位不再由 cfg 提供：唯一来源是 `battle_instinct_keybinds.json`；缺失时新建空 JSON，之后始终复用玩家 JSON。发布包不自带键位预设，也不会自动导入任何预设；玩家自行改名的键位文件才会被读取。
+- 键位不再由 cfg 提供：唯一来源是 `battle_instinct_keybinds.json`（以及玩家切换到的其他 `battle_instinct_keybinds*.json`）；缺失时新建空 JSON。发布包自带一份默认键位 JSON，玩家改过键位后更新时不要覆盖它。
 - Overlay 缓存 swap-chain 尺寸和编译后的 shader bytecode，ResizeBuffers 重建 renderer 时不再重复 `D3DCompile`。
 
 ## 第五轮：统一搓招匹配（3 步被动匹配）
@@ -56,6 +56,8 @@
 - `config::ComboBindings` 是一张 4096 槽统一表（13 token × 4 bit × 3 位），值 `Release::{Art,Tool}`；招式和忍具共用，键位唯一性由插入冲突检测保证。内存从 arts/tools/tools3 三张表约 66 KB 降到 32 KB。
 - 匹配窗口只有三个，且**所有键位通用**（招式与忍具共用）：`连招双键时限`（首→尾，默认 0.3s）、`连招首中时限`（默认 0.3s）、`连招中尾时限`（默认 1s）。旧键名 `rl触发时限` / `忍具触发时限` 仍被解析，作为同一个双键窗口的别名。
 - 键位编辑器在「多段忍具触发时限」下方固定显示三行数值输入（双键 / 首中 / 中尾），招式与忍具编辑器都有；保存时若改过任一行，写入键位 JSON 顶层 `"combo_windows": {"pair_ms","stage_ms","tail_ms"}`，JSON 优先于 cfg 注释；没改过则不写，继续跟随 cfg。
+- 键位存档：每份存档是与 cfg 同目录的一个 JSON —— 默认 `battle_instinct_keybinds.json`，新建的依次为 `battle_instinct_keybinds1.json`、`…2.json`…，命名后为 `battle_instinct_keybinds<名称>.json`。指针文件 `battle_instinct_keybinds.current`（内容是一行文件名）决定游戏读哪一份；没有指针就是默认文件。旧版 `battle_instinct_profiles/` 会在首次加载时迁移成这套命名。
+- 编辑器在键位槽与键盘网格之间提供存档区：`<`/`>` 选择、名称输入 + 新建 / 重命名 / 删除 / 应用。新建 = 复制当前键位成新文件（不切换）；应用 = 改指针并热重载；重命名 = 改 JSON 文件名（若它是当前生效的，指针自动跟随）；保存只写当前生效的那一份 JSON。
 - `awaiting_*` 由配置期预计算的前缀掩码（`prefix1` 位图 + `prefix2` 144 位图）判定，O(1) 位运算，不再有"有 first 就算待续"的结构性误判。
 - `ProstheticState` 去掉 `tool_first/tool_middle` 及其 age、`classify_tool_tail` 等匹配代码，只保留槽位、多段锁、回默认、USE 注入；匹配结果由 `core.rs` 派发到 `arm_tool`。
 - 跨类别优先级由"忍具先处理"变为"最长后缀优先"；同一串键仍不可能同时属于两类（`apply_to_config` 冲突检测）。

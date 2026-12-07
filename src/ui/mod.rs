@@ -124,6 +124,21 @@ pub(crate) fn on_key(hwnd: HWND, vk: u32) -> bool {
         {
             let mut state = lock_state();
             if let Some(editor) = state.editor.as_mut() {
+                if editor.profile_name_is_active() {
+                    let handled = if vk == VK_BACK.0 as u32 {
+                        editor.backspace_profile_name();
+                        true
+                    } else if vk == VK_RETURN.0 as u32 || vk == VK_ESCAPE.0 as u32 {
+                        editor.deactivate_profile_name();
+                        true
+                    } else {
+                        false
+                    };
+                    if handled {
+                        paint_worker::request_repaint();
+                        return true;
+                    }
+                }
                 if editor.active_window().is_some() {
                     let handled = if vk == VK_BACK.0 as u32 {
                         editor.backspace_window();
@@ -191,15 +206,18 @@ pub(crate) fn on_char(value: char) {
         let Some(editor) = state.editor.as_mut() else {
             return;
         };
-        if editor.active_window().is_none() && !editor.tool_lock_is_active() {
+        if editor.profile_name_is_active() {
+            editor.push_profile_name_char(value);
+            true
+        } else if editor.active_window().is_some() {
+            editor.push_window_char(value);
+            true
+        } else if editor.tool_lock_is_active() {
+            editor.push_tool_lock_char(value);
+            true
+        } else {
             return;
         }
-        if editor.active_window().is_some() {
-            editor.push_window_char(value);
-        } else {
-            editor.push_tool_lock_char(value);
-        }
-        true
     };
     if changed {
         paint_worker::request_repaint();
@@ -369,6 +387,10 @@ enum ClickAction {
     SaveSchemes(Vec<Vec<KeyToken>>, bool),
     ResetNow,
     Cancel,
+    ApplyProfile(String),
+    DeleteProfile(String),
+    RenameProfile(String),
+    CreateProfile,
 }
 
 fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAction {
@@ -392,6 +414,8 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
                             editor.delete_selected_scheme();
                             ClickAction::None
                         }
+                        Some(ModalAction::ApplyProfile(name)) => ClickAction::ApplyProfile(name),
+                        Some(ModalAction::DeleteProfile(name)) => ClickAction::DeleteProfile(name),
                     };
                 }
             }
@@ -402,11 +426,68 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
         return ClickAction::None;
     }
 
+    // Bottom buttons win over everything else: on small panels the key grid can
+    // overlap them, and a swallowed Save click would look like a no-op.
+    if l.save.contains(x, y) {
+        return ClickAction::Save;
+    }
+    if l.reset.contains(x, y) {
+        editor.request_reset();
+        return ClickAction::None;
+    }
+    if l.cancel.contains(x, y) {
+        return ClickAction::Cancel;
+    }
+
     for (index, rect) in l.window_inputs.iter().copied().enumerate() {
         if rect.contains(x, y) {
             editor.activate_window(index);
             return ClickAction::None;
         }
+    }
+    if l.profile_prev.contains(x, y) {
+        editor.profile_prev();
+        return ClickAction::None;
+    }
+    if l.profile_next.contains(x, y) {
+        editor.profile_next();
+        return ClickAction::None;
+    }
+    if l.profile_name_input.contains(x, y) {
+        editor.activate_profile_name();
+        return ClickAction::None;
+    }
+    if l.profile_apply.contains(x, y) {
+        let Some(name) = editor.selected_profile().map(ToOwned::to_owned) else {
+            editor.show_message(i18n::pick("还没有可应用的存档。", "There is no profile to apply yet."));
+            return ClickAction::None;
+        };
+        if editor.is_dirty() {
+            editor.show_apply_profile_confirm(&name);
+            return ClickAction::None;
+        }
+        return ClickAction::ApplyProfile(name);
+    }
+    if l.profile_new.contains(x, y) {
+        return ClickAction::CreateProfile;
+    }
+    if l.profile_rename.contains(x, y) {
+        let Some(name) = editor.selected_profile().map(ToOwned::to_owned) else {
+            editor.show_message(i18n::pick(
+                "还没有可重命名的存档。",
+                "There is no profile to rename yet.",
+            ));
+            return ClickAction::None;
+        };
+        return ClickAction::RenameProfile(name);
+    }
+    if l.profile_delete.contains(x, y) {
+        let Some(name) = editor.selected_profile().map(ToOwned::to_owned) else {
+            editor.show_message(i18n::pick("还没有可删除的存档。", "There is no profile to delete yet."));
+            return ClickAction::None;
+        };
+        editor.show_delete_profile_confirm(&name);
+        return ClickAction::None;
     }
     if let Some(input) = l.tool_lock_input {
         if input.contains(x, y) {
@@ -419,6 +500,9 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
     }
     if editor.active_window().is_some() {
         editor.deactivate_windows();
+    }
+    if editor.profile_name_is_active() {
+        editor.deactivate_profile_name();
     }
 
     for (index, rect) in l.scheme_buttons.iter().copied().enumerate() {
@@ -463,16 +547,7 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
             return ClickAction::None;
         }
     }
-    if l.save.contains(x, y) {
-        ClickAction::Save
-    } else if l.reset.contains(x, y) {
-        editor.request_reset();
-        ClickAction::None
-    } else if l.cancel.contains(x, y) {
-        ClickAction::Cancel
-    } else {
-        ClickAction::None
-    }
+    ClickAction::None
 }
 
 fn handle_click(state: &mut UiState, x: i32, y: i32, w: i32, h: i32) {
@@ -491,10 +566,22 @@ fn handle_click(state: &mut UiState, x: i32, y: i32, w: i32, h: i32) {
         ClickAction::SaveSchemes(schemes, overwrite) => save_editor_schemes(state, schemes, overwrite),
         ClickAction::ResetNow => reset_editor_binding(state),
         ClickAction::Cancel => request_close_state(state),
+        ClickAction::ApplyProfile(name) => apply_profile_action(state, &name),
+        ClickAction::DeleteProfile(name) => delete_profile_action(state, &name),
+        ClickAction::RenameProfile(name) => rename_profile_action(state, &name),
+        ClickAction::CreateProfile => create_profile_action(state),
     }
 }
 
 fn save_editor(state: &mut UiState) {
+    if let Some(editor) = state.editor.as_ref() {
+        log::warn!(
+            "ui: save request uid={} schemes={} dirty={}",
+            editor.uid,
+            editor.schemes.len(),
+            editor.is_dirty()
+        );
+    }
     let schemes = {
         let Some(editor) = state.editor.as_mut() else {
             return;
@@ -617,6 +704,186 @@ fn save_editor_schemes(state: &mut UiState, schemes: Vec<Vec<KeyToken>>, overwri
     }
 }
 
+fn apply_profile_action(state: &mut UiState, file: &str) {
+    match bindings::apply_profile(&state.cfg_path, file) {
+        Ok(()) => {
+            bindings::request_reload();
+            reload_editor(state);
+            log::warn!("ui: applied profile file={file}");
+        }
+        Err(error) => {
+            if let Some(editor) = state.editor.as_mut() {
+                editor.show_message(&format!(
+                    "{}: {error:#}",
+                    i18n::pick("应用存档失败", "Apply profile failed")
+                ));
+            }
+        }
+    }
+}
+
+/// Rebuild the open editor from the (re)loaded active keybinds.
+fn reload_editor(state: &mut UiState) {
+    let Some((uid, menu_uid, menu_category)) = state
+        .editor
+        .as_ref()
+        .map(|editor| (editor.uid, editor.menu_uid, editor.menu_category))
+    else {
+        return;
+    };
+    match BindingSnapshot::load(&state.cfg_path) {
+        Ok(snapshot) => {
+            if let Some(mut editor) = Editor::new(uid, snapshot) {
+                editor.menu_uid = menu_uid;
+                editor.menu_category = menu_category;
+                state.editor = Some(editor);
+                paint_worker::request_repaint();
+            }
+        }
+        Err(error) => log::warn!("ui: cannot reload keybinds: {error:#}"),
+    }
+}
+
+/// Create a new profile file from what the editor currently shows. The new
+/// file is selected but not switched to; `应用存档` does the switch.
+fn create_profile_action(state: &mut UiState) {
+    let Some(editor) = state.editor.as_mut() else {
+        return;
+    };
+    if !editor.complete() {
+        editor.show_message(i18n::pick(
+            "请先完成所有方案的键位配置",
+            "Complete every scheme before saving.",
+        ));
+        return;
+    }
+    if let Err(message) = editor.window_save_ms() {
+        editor.show_message(&message);
+        return;
+    }
+    let tool_lock_ms = match editor.tool_lock_save_value() {
+        Ok(value) => value,
+        Err(message) => {
+            editor.show_message(&message);
+            return;
+        }
+    };
+    let schemes = editor.all_keys();
+    if let Err(error) = editor.snapshot.validate_scheme_set(editor.uid, &schemes) {
+        let message = match error {
+            BindingValidationError::Occupied => i18n::pick(
+                "键位与其他技能/忍具冲突，请先调整后再新建存档。",
+                "Those keys are already used by another skill; adjust them first.",
+            )
+            .to_string(),
+            other => i18n::validation_error(other),
+        };
+        editor.show_message(&message);
+        return;
+    }
+    let raw_name = editor.next_profile_name();
+    let suffix = match bindings::sanitize_profile_name(&raw_name) {
+        Ok(suffix) => suffix,
+        Err(error) => {
+            editor.show_message(&error.to_string());
+            return;
+        }
+    };
+    let windows = editor.window_save_value().unwrap_or(None);
+    let uid = editor.uid;
+    let snapshot = editor.snapshot.clone();
+
+    let result = bindings::save_ui_schemes(&state.cfg_path, &snapshot, uid, schemes, tool_lock_ms).and_then(|()| {
+        if let Some(windows) = windows {
+            bindings::save_combo_windows(&state.cfg_path, windows)?;
+        }
+        bindings::create_profile(&state.cfg_path, &suffix)
+    });
+
+    match result {
+        Ok(file) => {
+            let profiles = bindings::list_profiles(&state.cfg_path);
+            let active = bindings::active_bind_file_name(&state.cfg_path);
+            if let Some(editor) = state.editor.as_mut() {
+                editor.set_profiles(profiles, active);
+                if let Some(index) = editor.profiles.iter().position(|name| name == &file) {
+                    editor.profile_selected = index;
+                }
+                editor.clear_profile_name();
+                editor.deactivate_profile_name();
+                editor.mark_saved();
+            }
+            paint_worker::request_repaint();
+            log::warn!("ui: created profile file={file}");
+        }
+        Err(error) => {
+            if let Some(editor) = state.editor.as_mut() {
+                editor.show_message(&format!(
+                    "{}: {error:#}",
+                    i18n::pick("新建存档失败", "Create profile failed")
+                ));
+            }
+        }
+    }
+}
+
+fn rename_profile_action(state: &mut UiState, file: &str) {
+    let Some(editor) = state.editor.as_mut() else {
+        return;
+    };
+    let raw_name = editor.profile_name_text().trim().to_string();
+    if raw_name.is_empty() {
+        editor.show_message(i18n::pick(
+            "请先在「存档名」里输入新名称",
+            "Type a new name in the profile name field first.",
+        ));
+        return;
+    }
+    let suffix = match bindings::sanitize_profile_name(&raw_name) {
+        Ok(suffix) => suffix,
+        Err(error) => {
+            editor.show_message(&error.to_string());
+            return;
+        }
+    };
+    match bindings::rename_profile(&state.cfg_path, file, &suffix) {
+        Ok(new_file) => {
+            reload_editor(state);
+            if let Some(editor) = state.editor.as_mut() {
+                editor.clear_profile_name();
+                editor.deactivate_profile_name();
+                if let Some(index) = editor.profiles.iter().position(|name| name == &new_file) {
+                    editor.profile_selected = index;
+                }
+                paint_worker::request_repaint();
+            }
+            log::warn!("ui: renamed profile {file} -> {new_file}");
+        }
+        Err(error) => {
+            if let Some(editor) = state.editor.as_mut() {
+                editor.show_message(&format!("{}: {error:#}", i18n::pick("重命名失败", "Rename failed")));
+            }
+        }
+    }
+}
+
+fn delete_profile_action(state: &mut UiState, file: &str) {
+    match bindings::delete_profile(&state.cfg_path, file) {
+        Ok(()) => {
+            reload_editor(state);
+            log::warn!("ui: deleted profile file={file}");
+        }
+        Err(error) => {
+            if let Some(editor) = state.editor.as_mut() {
+                editor.show_message(&format!(
+                    "{}: {error:#}",
+                    i18n::pick("删除存档失败", "Delete profile failed")
+                ));
+            }
+        }
+    }
+}
+
 fn reset_editor_binding(state: &mut UiState) {
     let (uid, name) = match state.editor.as_ref() {
         Some(editor) => (editor.uid, editor.name.clone()),
@@ -633,5 +900,122 @@ fn reset_editor_binding(state: &mut UiState) {
                 editor.show_message(&format!("{}: {error:#}", i18n::pick("重置失败", "Reset failed"),));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::editor::Editor;
+
+    fn conflict_state() -> (UiState, std::path::PathBuf) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("bi-conflict-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "").unwrap();
+        std::fs::write(
+            dir.join(bindings::KEYBIND_FILE),
+            r#"{"version":3,"bindings":[{"uid":7100,"keys":["Interact","Attack"]}]}"#,
+        )
+        .unwrap();
+        let snapshot = BindingSnapshot::load(&cfg).unwrap();
+        let mut editor = Editor::new(5200, snapshot).unwrap();
+        editor.click_key(KeyToken::Interact);
+        editor.click_key(KeyToken::Attack);
+        let state = UiState {
+            editor: Some(editor),
+            frame_width: 800,
+            frame_height: 900,
+            cursor_x: 0.0,
+            cursor_y: 0.0,
+            cfg_path: cfg.clone(),
+            game_hwnd: 0,
+            client_width: 800,
+            client_height: 900,
+        };
+        (state, dir)
+    }
+
+    #[test]
+    fn saving_occupied_keys_asks_before_overwriting() {
+        let (mut state, dir) = conflict_state();
+        save_editor(&mut state);
+        let modal = state
+            .editor
+            .as_ref()
+            .unwrap()
+            .modal
+            .as_ref()
+            .expect("overwrite modal should be shown");
+        assert!(matches!(modal.buttons[0].action, ModalAction::OverwriteAndSave(_)));
+        assert!(matches!(modal.buttons[1].action, ModalAction::Dismiss));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn save_button_click_requests_save() {
+        let (mut state, dir) = conflict_state();
+        let (w, h) = (560, 1013);
+        let l = layout(state.editor.as_ref().unwrap(), w, h);
+        let (x, y) = ((l.save.l + l.save.r) / 2, (l.save.t + l.save.b) / 2);
+        let action = {
+            let editor = state.editor.as_mut().unwrap();
+            click_action(editor, w, h, x, y)
+        };
+        assert!(matches!(action, ClickAction::Save), "save click must not be swallowed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overwrite_button_runs_the_overwriting_save() {
+        let (mut state, dir) = conflict_state();
+        save_editor(&mut state);
+        let (w, h) = (560, 1013);
+        let l = layout(state.editor.as_ref().unwrap(), w, h);
+        let rect = l.modal_buttons[0];
+        let (x, y) = ((rect.l + rect.r) / 2, (rect.t + rect.b) / 2);
+        let action = {
+            let editor = state.editor.as_mut().unwrap();
+            click_action(editor, w, h, x, y)
+        };
+        let ClickAction::SaveSchemes(schemes, overwrite) = action else {
+            panic!("overwrite button must request an overwriting save");
+        };
+        assert!(overwrite);
+        let snapshot = state.editor.as_ref().unwrap().snapshot.clone();
+        bindings::save_ui_schemes_overwrite(&state.cfg_path, &snapshot, 5200, schemes, None).unwrap();
+        let json = std::fs::read_to_string(dir.join(bindings::KEYBIND_FILE)).unwrap();
+        assert!(json.contains("\"uid\":5200"));
+        assert!(!json.contains("\"uid\":7100"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn save_click_wins_over_an_overlapping_key_grid() {
+        let (mut state, dir) = conflict_state();
+        // A short panel makes the key grid overlap the bottom buttons.
+        let (w, h) = (560, 680);
+        let l = layout(state.editor.as_ref().unwrap(), w, h);
+        let (x, y) = ((l.save.l + l.save.r) / 2, (l.save.t + l.save.b) / 2);
+        assert!(l.grid.iter().any(|item| item.rect.contains(x, y)));
+
+        let action = {
+            let editor = state.editor.as_mut().unwrap();
+            click_action(editor, w, h, x, y)
+        };
+        assert!(
+            matches!(action, ClickAction::Save),
+            "save must win over overlapping grid cells"
+        );
+
+        // The click reaches the save flow, which asks before overwriting.
+        save_editor(&mut state);
+        assert!(matches!(
+            state.editor.as_ref().unwrap().modal.as_ref().unwrap().buttons[0].action,
+            ModalAction::OverwriteAndSave(_)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

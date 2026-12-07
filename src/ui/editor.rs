@@ -38,6 +38,10 @@ impl WindowField {
         self.text != self.original
     }
 
+    fn mark_saved(&mut self) {
+        self.original = self.text.clone();
+    }
+
     fn activate(&mut self) {
         self.active = true;
         self.replace_on_type = true;
@@ -170,6 +174,8 @@ pub enum ModalAction {
     OverwriteAndSave(Vec<Vec<KeyToken>>),
     ResetAndClose,
     DeleteSelectedScheme,
+    ApplyProfile(String),
+    DeleteProfile(String),
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +245,14 @@ pub struct Editor {
     tool_lock_replace_on_type: bool,
     /// Global combo-window inputs (pair / first-middle / middle-tail), seconds.
     pub windows: [WindowField; WINDOW_FIELD_COUNT],
+    /// Keybind profiles on disk and the one currently highlighted.
+    pub profiles: Vec<String>,
+    pub profile_selected: usize,
+    /// File name of the keybind file the game currently reads.
+    pub active_file: String,
+    /// Text input used when creating a new profile (empty = automatic name).
+    profile_name_text: String,
+    profile_name_active: bool,
     pub modal: Option<Modal>,
     pub snapshot: BindingSnapshot,
 }
@@ -274,6 +288,9 @@ impl Editor {
             WindowField::new(snapshot.combo_windows.stage_ms),
             WindowField::new(snapshot.combo_windows.tail_ms),
         ];
+        let profiles = snapshot.profiles.clone();
+        let active_file = snapshot.active_file.clone();
+        let profile_selected = profiles.iter().position(|file| file == &active_file).unwrap_or(0);
         Some(Editor {
             uid,
             name,
@@ -290,6 +307,11 @@ impl Editor {
             tool_lock_active: false,
             tool_lock_replace_on_type: false,
             windows,
+            profiles,
+            profile_selected,
+            active_file,
+            profile_name_text: String::new(),
+            profile_name_active: false,
             modal: None,
             snapshot,
         })
@@ -316,6 +338,7 @@ impl Editor {
     pub fn activate_tool_lock(&mut self) {
         if self.has_tool_lock_setting() {
             self.deactivate_windows();
+            self.deactivate_profile_name();
             self.tool_lock_active = true;
             self.tool_lock_replace_on_type = true;
         }
@@ -399,6 +422,7 @@ impl Editor {
 
     pub fn activate_window(&mut self, index: usize) {
         self.deactivate_tool_lock();
+        self.deactivate_profile_name();
         for (i, field) in self.windows.iter_mut().enumerate() {
             if i == index {
                 field.activate();
@@ -444,6 +468,162 @@ impl Editor {
         } else {
             Ok(None)
         }
+    }
+
+    // ---- keybind profiles -------------------------------------------------
+
+    pub fn selected_profile(&self) -> Option<&str> {
+        self.profiles.get(self.profile_selected).map(String::as_str)
+    }
+
+    pub fn profile_prev(&mut self) {
+        if self.profiles.is_empty() {
+            return;
+        }
+        self.profile_selected = if self.profile_selected == 0 {
+            self.profiles.len() - 1
+        } else {
+            self.profile_selected - 1
+        };
+    }
+
+    pub fn profile_next(&mut self) {
+        if self.profiles.is_empty() {
+            return;
+        }
+        self.profile_selected = (self.profile_selected + 1) % self.profiles.len();
+    }
+
+    /// Display label for a keybind file: `默认` for the default file.
+    pub fn profile_label(file: &str) -> String {
+        if file == crate::bindings::KEYBIND_FILE {
+            i18n::pick("默认", "Default").to_string()
+        } else {
+            crate::bindings::profile_suffix(file).unwrap_or(file).to_string()
+        }
+    }
+
+    pub fn is_active_profile(&self, file: &str) -> bool {
+        self.active_file == file
+    }
+
+    /// Refresh the profile list after a file operation.
+    pub fn set_profiles(&mut self, profiles: Vec<String>, active_file: String) {
+        self.profile_selected = profiles.iter().position(|file| file == &active_file).unwrap_or(0);
+        self.profiles = profiles;
+        self.active_file = active_file;
+    }
+
+    pub fn profile_name_is_active(&self) -> bool {
+        self.profile_name_active
+    }
+
+    pub fn activate_profile_name(&mut self) {
+        self.deactivate_tool_lock();
+        self.deactivate_windows();
+        self.profile_name_active = true;
+    }
+
+    pub fn deactivate_profile_name(&mut self) {
+        self.profile_name_active = false;
+    }
+
+    pub fn profile_name_text(&self) -> &str {
+        &self.profile_name_text
+    }
+
+    pub fn clear_profile_name(&mut self) {
+        self.profile_name_text.clear();
+    }
+
+    pub fn push_profile_name_char(&mut self, value: char) {
+        if !self.profile_name_active {
+            return;
+        }
+        if value.is_control() || matches!(value, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            return;
+        }
+        if self.profile_name_text.chars().count() >= 20 {
+            return;
+        }
+        self.profile_name_text.push(value);
+    }
+
+    pub fn backspace_profile_name(&mut self) {
+        if self.profile_name_active {
+            self.profile_name_text.pop();
+        }
+    }
+
+    /// Suffix used when the player creates a profile: the typed name, or the
+    /// next free number.
+    pub fn next_profile_name(&self) -> String {
+        let raw = self.profile_name_text.trim();
+        if !raw.is_empty() {
+            return raw.to_string();
+        }
+        for index in 1..1000u32 {
+            let file = crate::bindings::profile_file_name(&index.to_string());
+            if !self.profiles.iter().any(|name| name == &file) {
+                return index.to_string();
+            }
+        }
+        "1000".to_string()
+    }
+
+    /// Mark the current editor content as saved (after writing the JSON).
+    pub fn mark_saved(&mut self) {
+        self.original = self.schemes.clone();
+        self.tool_lock_original_text = self.tool_lock_text.clone();
+        for field in &mut self.windows {
+            field.mark_saved();
+        }
+    }
+
+    pub fn show_apply_profile_confirm(&mut self, name: &str) {
+        let label = Self::profile_label(name);
+        self.modal = Some(Modal {
+            message: if i18n::is_en() {
+                format!("Switch to profile \"{label}\"? Unsaved key changes will be lost.")
+            } else {
+                format!("切换到存档「{label}」？当前未保存的键位修改会丢失。")
+            },
+            buttons: vec![
+                ModalButton {
+                    label: i18n::pick("应用存档", "Apply").into(),
+                    action: ModalAction::ApplyProfile(name.to_string()),
+                    style: ModalButtonStyle::Primary,
+                },
+                ModalButton {
+                    label: i18n::pick("取消", "Cancel").into(),
+                    action: ModalAction::Dismiss,
+                    style: ModalButtonStyle::Neutral,
+                },
+            ],
+        });
+    }
+
+    pub fn show_delete_profile_confirm(&mut self, name: &str) {
+        let label = Self::profile_label(name);
+        self.modal = Some(Modal {
+            message: if i18n::is_en() {
+                format!("Delete profile \"{label}\"? The keybinds in the game stay unchanged.")
+            } else {
+                format!("确定删除存档「{label}」吗？游戏内当前键位不会改变。")
+            },
+            buttons: vec![
+                ModalButton {
+                    label: i18n::pick("确认删除", "Delete").into(),
+                    action: ModalAction::DeleteProfile(name.to_string()),
+                    style: ModalButtonStyle::Danger,
+                },
+                ModalButton {
+                    label: i18n::pick("取消", "Cancel").into(),
+                    action: ModalAction::Dismiss,
+                    style: ModalButtonStyle::Neutral,
+                },
+            ],
+        });
     }
 
     pub fn selected_scheme(&self) -> &SchemeDraft {
@@ -852,6 +1032,17 @@ pub struct Layout {
     /// Global combo-window rows: pair / first-middle / middle-tail.
     pub window_labels: Vec<Rect>,
     pub window_inputs: Vec<Rect>,
+    /// Keybind-profile section, sitting right above the key grid.
+    pub profile_title: Rect,
+    pub profile_prev: Rect,
+    pub profile_current: Rect,
+    pub profile_next: Rect,
+    pub profile_apply: Rect,
+    pub profile_name_label: Rect,
+    pub profile_name_input: Rect,
+    pub profile_new: Rect,
+    pub profile_rename: Rect,
+    pub profile_delete: Rect,
     pub grid: Vec<GridItem>,
     pub save: Rect,
     pub reset: Rect,
@@ -990,7 +1181,65 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
         }
     }
 
-    let grid_top = slots_top + slots_h + 12;
+    // Keybind profiles: selector + apply on one row, name + new/delete below.
+    let profile_top = slots_top + slots_h + 12;
+    let width = content_r - content_l;
+    let row_h = 34;
+    let row_gap = 6;
+    let label_w = (width * 14 / 100).clamp(56, 110);
+    let arrow_w = 34;
+    let name_w = (width * 40 / 100).clamp(140, 320);
+    let profile_title = Rect::new(content_l, profile_top, content_l + label_w, profile_top + row_h);
+    let profile_prev = Rect::new(
+        profile_title.r + row_gap,
+        profile_top,
+        profile_title.r + row_gap + arrow_w,
+        profile_top + row_h,
+    );
+    let profile_current = Rect::new(
+        profile_prev.r + row_gap,
+        profile_top,
+        profile_prev.r + row_gap + name_w,
+        profile_top + row_h,
+    );
+    let profile_next = Rect::new(
+        profile_current.r + row_gap,
+        profile_top,
+        profile_current.r + row_gap + arrow_w,
+        profile_top + row_h,
+    );
+    let apply_w = 110;
+    let profile_apply = Rect::new(content_r - apply_w, profile_top, content_r, profile_top + row_h);
+    let profile_row2 = profile_top + row_h + row_gap;
+    let profile_name_label = Rect::new(content_l, profile_row2, content_l + label_w, profile_row2 + row_h);
+    let profile_name_input = Rect::new(
+        profile_name_label.r + row_gap,
+        profile_row2,
+        profile_name_label.r + row_gap + name_w,
+        profile_row2 + row_h,
+    );
+    let buttons_left = profile_name_input.r + row_gap;
+    let button_w = ((content_r - buttons_left - 2 * row_gap) / 3).max(60);
+    let profile_new = Rect::new(
+        buttons_left,
+        profile_row2,
+        buttons_left + button_w,
+        profile_row2 + row_h,
+    );
+    let profile_rename = Rect::new(
+        profile_new.r + row_gap,
+        profile_row2,
+        profile_new.r + row_gap + button_w,
+        profile_row2 + row_h,
+    );
+    let profile_delete = Rect::new(
+        profile_rename.r + row_gap,
+        profile_row2,
+        content_r,
+        profile_row2 + row_h,
+    );
+
+    let grid_top = profile_row2 + row_h + 12;
     let gap = 6;
     let items = grid_items(editor);
     let cols = 4usize;
@@ -1067,6 +1316,16 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
         tool_lock_input,
         window_labels,
         window_inputs,
+        profile_title,
+        profile_prev,
+        profile_current,
+        profile_next,
+        profile_apply,
+        profile_name_label,
+        profile_name_input,
+        profile_new,
+        profile_rename,
+        profile_delete,
         grid,
         save,
         reset,
@@ -1119,6 +1378,8 @@ mod tests {
             tool_lock_ms: Default::default(),
             tool_lock_override_ms: Default::default(),
             combo_windows: ComboWindows::default(),
+            active_file: crate::bindings::KEYBIND_FILE.to_string(),
+            profiles: Vec::new(),
         }
     }
 
@@ -1399,6 +1660,67 @@ mod tests {
         e.activate_window(2);
         assert!(!e.tool_lock_is_active());
         assert_eq!(e.active_window(), Some(2));
+    }
+
+    #[test]
+    fn profile_section_sits_between_slots_and_the_key_grid() {
+        let e = editor(7100, vec![KeyToken::Interact, KeyToken::Attack]);
+        let l = layout(&e, 800, 900);
+        assert!(l.slots[0].b <= l.profile_title.t);
+        assert!(l.profile_name_input.b <= l.grid[0].rect.t);
+        assert!(l.profile_delete.b <= l.grid[0].rect.t);
+        assert!(l.profile_apply.r <= l.panel.r);
+    }
+
+    #[test]
+    fn profile_selection_cycles_and_name_input_filters_characters() {
+        let mut snap = snapshot_with(7100, vec![vec![KeyToken::Interact, KeyToken::Attack]]);
+        snap.profiles = vec![
+            crate::bindings::KEYBIND_FILE.to_string(),
+            "battle_instinct_keybinds1.json".to_string(),
+            "battle_instinct_keybinds2.json".to_string(),
+        ];
+        snap.active_file = "battle_instinct_keybinds2.json".to_string();
+        let mut e = Editor::new(7100, snap).unwrap();
+        assert_eq!(e.selected_profile(), Some("battle_instinct_keybinds2.json"));
+        e.profile_next();
+        assert_eq!(e.selected_profile(), Some(crate::bindings::KEYBIND_FILE));
+        e.profile_prev();
+        assert_eq!(e.selected_profile(), Some("battle_instinct_keybinds2.json"));
+        assert_eq!(Editor::profile_label(crate::bindings::KEYBIND_FILE), "默认");
+        assert!(e.is_active_profile("battle_instinct_keybinds2.json"));
+
+        e.activate_profile_name();
+        assert!(e.profile_name_is_active());
+        for ch in "主号/b:?主号".chars() {
+            e.push_profile_name_char(ch);
+        }
+        assert_eq!(e.profile_name_text(), "主号b主号");
+        e.backspace_profile_name();
+        assert_eq!(e.profile_name_text(), "主号b主");
+        assert_eq!(e.next_profile_name(), "主号b主");
+        e.clear_profile_name();
+        assert_eq!(e.next_profile_name(), "3");
+    }
+
+    #[test]
+    fn applying_a_profile_requires_confirmation_when_dirty() {
+        let mut e = editor(7100, vec![KeyToken::Interact, KeyToken::Attack]);
+        e.activate_tool_lock();
+        e.activate_window(0);
+        e.push_window_char('0');
+        assert!(e.is_dirty());
+        e.show_apply_profile_confirm("存档1");
+        let modal = e.modal.as_ref().unwrap();
+        assert!(matches!(modal.buttons[0].action, ModalAction::ApplyProfile(_)));
+        assert!(matches!(modal.buttons[1].action, ModalAction::Dismiss));
+
+        e.modal = None;
+        e.show_delete_profile_confirm("存档1");
+        assert!(matches!(
+            e.modal.as_ref().unwrap().buttons[0].action,
+            ModalAction::DeleteProfile(_)
+        ));
     }
 
     #[test]

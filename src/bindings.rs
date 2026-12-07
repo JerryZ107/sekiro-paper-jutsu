@@ -206,10 +206,11 @@ pub struct UiBindings {
 
 impl UiBindings {
     pub fn path_for_cfg(cfg_path: &Path) -> PathBuf {
-        cfg_path.with_file_name(KEYBIND_FILE)
+        active_bind_file(cfg_path)
     }
 
     pub fn load(cfg_path: &Path) -> Result<UiBindings> {
+        migrate_legacy_profiles(cfg_path);
         let path = Self::path_for_cfg(cfg_path);
         if !path.exists() {
             // A missing player JSON starts empty. `battle_instinct_keybinds.json2`
@@ -263,7 +264,11 @@ impl UiBindings {
     }
 
     pub fn save(&self, cfg_path: &Path) -> Result<()> {
-        let path = Self::path_for_cfg(cfg_path);
+        self.write_to(&Self::path_for_cfg(cfg_path))
+    }
+
+    /// Serialize to an explicit path (the active JSON or one profile file).
+    fn write_to(&self, path: &Path) -> Result<()> {
         let mut uids: Vec<u32> = self
             .entries
             .keys()
@@ -331,12 +336,15 @@ impl UiBindings {
 
         let tmp = path.with_extension("json.tmp");
         let backup = path.with_extension("json.bak");
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
         fs::write(&tmp, text.as_bytes()).with_context(|| format!("write temp keybind JSON {}", tmp.display()))?;
         if path.exists() {
-            let _ = fs::copy(&path, &backup);
-            fs::remove_file(&path).with_context(|| format!("replace keybind JSON {}", path.display()))?;
+            let _ = fs::copy(path, &backup);
+            fs::remove_file(path).with_context(|| format!("replace keybind JSON {}", path.display()))?;
         }
-        fs::rename(&tmp, &path).with_context(|| format!("commit keybind JSON {}", path.display()))?;
+        fs::rename(&tmp, path).with_context(|| format!("commit keybind JSON {}", path.display()))?;
         Ok(())
     }
 }
@@ -388,6 +396,216 @@ pub fn save_combo_windows(cfg_path: &Path, windows: ComboWindows) -> Result<()> 
     let mut ui = UiBindings::load(cfg_path)?;
     ui.combo_windows = Some(windows);
     ui.save(cfg_path)
+}
+
+//----------------------------------------------------------------------------
+//
+//  Keybind profiles: one JSON per save, switched by a pointer file
+//
+//----------------------------------------------------------------------------
+
+/// Points at the active profile file (a bare file name, no path).
+pub const KEYBIND_POINTER_FILE: &str = "battle_instinct_keybinds.current";
+/// Every profile file starts with this prefix.
+const PROFILE_PREFIX: &str = "battle_instinct_keybinds";
+/// Legacy one-JSON-per-profile folder, migrated on first load.
+const LEGACY_PROFILE_DIR: &str = "battle_instinct_profiles";
+
+fn bind_dir(cfg_path: &Path) -> &Path {
+    cfg_path.parent().unwrap_or_else(|| Path::new("."))
+}
+
+/// File name for a profile suffix; the empty suffix is the default file.
+pub fn profile_file_name(suffix: &str) -> String {
+    if suffix.is_empty() {
+        KEYBIND_FILE.to_string()
+    } else {
+        format!("{PROFILE_PREFIX}{suffix}.json")
+    }
+}
+
+/// Suffix of a keybind file name (`None` when the name is not one of ours).
+pub fn profile_suffix(file: &str) -> Option<&str> {
+    let stem = file.strip_suffix(".json")?;
+    if stem == PROFILE_PREFIX {
+        Some("")
+    } else {
+        stem.strip_prefix(PROFILE_PREFIX)
+    }
+}
+
+/// Keybind file the game currently reads (pointer-aware).
+pub fn active_bind_file(cfg_path: &Path) -> PathBuf {
+    let dir = bind_dir(cfg_path);
+    if let Ok(text) = fs::read_to_string(dir.join(KEYBIND_POINTER_FILE)) {
+        let name = text.trim();
+        if profile_suffix(name).is_some() && dir.join(name).is_file() {
+            return dir.join(name);
+        }
+    }
+    dir.join(KEYBIND_FILE)
+}
+
+/// File name of the file the game currently reads.
+pub fn active_bind_file_name(cfg_path: &Path) -> String {
+    active_bind_file(cfg_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(KEYBIND_FILE)
+        .to_string()
+}
+
+fn set_active_bind_file(cfg_path: &Path, file: &str) -> Result<()> {
+    if profile_suffix(file).is_none() {
+        return Err(anyhow!("无效的存档文件名：{file}"));
+    }
+    let dir = bind_dir(cfg_path);
+    if file == KEYBIND_FILE {
+        let pointer = dir.join(KEYBIND_POINTER_FILE);
+        if pointer.exists() {
+            fs::remove_file(&pointer).with_context(|| format!("remove {}", pointer.display()))?;
+        }
+        return Ok(());
+    }
+    if !dir.join(file).is_file() {
+        return Err(anyhow!("存档文件不存在：{file}"));
+    }
+    fs::write(dir.join(KEYBIND_POINTER_FILE), file.as_bytes()).with_context(|| format!("write {KEYBIND_POINTER_FILE}"))
+}
+
+/// Every keybind file: default first, then numbered, then named.
+pub fn list_profiles(cfg_path: &Path) -> Vec<String> {
+    let dir = bind_dir(cfg_path);
+    let mut files: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_type().map(|kind| kind.is_file()).unwrap_or(false))
+                .filter_map(|entry| entry.file_name().to_str().map(ToOwned::to_owned))
+                .filter(|name| profile_suffix(name).is_some())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !files.iter().any(|name| name == KEYBIND_FILE) {
+        files.push(KEYBIND_FILE.to_string());
+    }
+    files.sort_by_key(|name| profile_sort_key(name));
+    files.dedup();
+    files
+}
+
+fn profile_sort_key(name: &str) -> (u8, u32, String) {
+    match profile_suffix(name).unwrap_or("") {
+        "" => (0, 0, String::new()),
+        suffix => match suffix.parse::<u32>() {
+            Ok(number) => (1, number, String::new()),
+            Err(_) => (2, 0, suffix.to_lowercase()),
+        },
+    }
+}
+
+/// Profile names become part of a file name, so reject separators etc.
+pub fn sanitize_profile_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
+    let invalid = name.is_empty()
+        || name.chars().count() > 20
+        || name.ends_with('.')
+        || name.eq_ignore_ascii_case("current")
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'));
+    if invalid {
+        return Err(anyhow!("存档名称需为 1–20 个字符，且不能包含 \\ / : * ? \" < > |"));
+    }
+    Ok(name.to_string())
+}
+
+/// Copy the current keybinds into a new profile file; returns its file name.
+pub fn create_profile(cfg_path: &Path, suffix: &str) -> Result<String> {
+    let file = profile_file_name(suffix);
+    let path = bind_dir(cfg_path).join(&file);
+    if path.exists() {
+        return Err(anyhow!("存档「{file}」已存在"));
+    }
+    let ui = UiBindings::load(cfg_path)?;
+    ui.write_to(&path)?;
+    Ok(file)
+}
+
+/// Rename a profile file; the pointer follows the rename when it was active.
+pub fn rename_profile(cfg_path: &Path, file: &str, suffix: &str) -> Result<String> {
+    if file == KEYBIND_FILE {
+        return Err(anyhow!("默认存档不能重命名"));
+    }
+    let dir = bind_dir(cfg_path);
+    let source = dir.join(file);
+    if !source.is_file() {
+        return Err(anyhow!("存档不存在：{file}"));
+    }
+    let target_file = profile_file_name(suffix);
+    if target_file == file {
+        return Ok(file.to_string());
+    }
+    if dir.join(&target_file).exists() {
+        return Err(anyhow!("存档「{target_file}」已存在"));
+    }
+    // Resolve the active file before the rename: afterwards the pointer would
+    // fall back to the default because the old name no longer exists.
+    let was_active = active_bind_file_name(cfg_path) == file;
+    fs::rename(&source, dir.join(&target_file)).with_context(|| format!("rename {file}"))?;
+    if was_active {
+        set_active_bind_file(cfg_path, &target_file)?;
+    }
+    Ok(target_file)
+}
+
+/// Switch the game to another keybind file (hot reload is triggered by the caller).
+pub fn apply_profile(cfg_path: &Path, file: &str) -> Result<()> {
+    set_active_bind_file(cfg_path, file)
+}
+
+/// Delete a profile file; deleting the active one falls back to the default.
+pub fn delete_profile(cfg_path: &Path, file: &str) -> Result<()> {
+    if file == KEYBIND_FILE {
+        return Err(anyhow!("默认存档不能删除"));
+    }
+    let was_active = active_bind_file_name(cfg_path) == file;
+    let path = bind_dir(cfg_path).join(file);
+    if path.exists() {
+        fs::remove_file(&path).with_context(|| format!("delete {file}"))?;
+    }
+    if was_active {
+        set_active_bind_file(cfg_path, KEYBIND_FILE)?;
+    }
+    Ok(())
+}
+
+/// Move `battle_instinct_profiles/*.json` into the flat naming scheme once.
+fn migrate_legacy_profiles(cfg_path: &Path) {
+    let dir = bind_dir(cfg_path);
+    let legacy = dir.join(LEGACY_PROFILE_DIR);
+    let Ok(entries) = fs::read_dir(&legacy) else {
+        return;
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let mut suffix = stem.to_string();
+        let mut target = dir.join(profile_file_name(&suffix));
+        let mut index = 2;
+        while target.exists() {
+            suffix = format!("{stem}-{index}");
+            target = dir.join(profile_file_name(&suffix));
+            index += 1;
+        }
+        let _ = fs::rename(&path, &target);
+    }
+    let _ = fs::remove_dir(&legacy);
 }
 
 fn parse_uid_field(obj: &str) -> Option<u32> {
@@ -472,6 +690,10 @@ pub struct BindingSnapshot {
     pub tool_lock_override_ms: HashSet<u32>,
     /// Global combo windows currently in effect (milliseconds).
     pub combo_windows: ComboWindows,
+    /// File name of the active keybind file.
+    pub active_file: String,
+    /// Every keybind file on disk, default first.
+    pub profiles: Vec<String>,
 }
 
 impl BindingSnapshot {
@@ -518,6 +740,8 @@ impl BindingSnapshot {
             tool_lock_ms,
             tool_lock_override_ms,
             combo_windows: ui.combo_windows.unwrap_or_else(|| ComboWindows::from_config(config)),
+            active_file: active_bind_file_name(cfg_path),
+            profiles: list_profiles(cfg_path),
         }
     }
 
@@ -864,6 +1088,8 @@ mod tests {
             tool_lock_ms: HashMap::new(),
             tool_lock_override_ms: HashSet::new(),
             combo_windows: ComboWindows::default(),
+            active_file: KEYBIND_FILE.to_string(),
+            profiles: Vec::new(),
         };
         let error = snap
             .validate_candidate(5200, &[KeyToken::Interact, KeyToken::Attack])
@@ -919,6 +1145,114 @@ mod tests {
         let snapshot = BindingSnapshot::load(&cfg).unwrap();
         assert_eq!(snapshot.combo_windows.pair_ms, 400);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn profiles_switch_by_pointer_and_ignore_backup_files() {
+        let dir = temp_dir("profiles");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "").unwrap();
+
+        // The default file is always listed, even before it exists.
+        assert_eq!(active_bind_file_name(&cfg), KEYBIND_FILE);
+        assert_eq!(list_profiles(&cfg), vec![KEYBIND_FILE.to_string()]);
+
+        let mut ui = UiBindings::default();
+        ui.entries
+            .insert(7100, vec![vec![KeyToken::Interact, KeyToken::Interact]]);
+        ui.save(&cfg).unwrap();
+
+        // New save = numbered copy; it does not switch the active file.
+        let first = create_profile(&cfg, "1").unwrap();
+        assert_eq!(first, "battle_instinct_keybinds1.json");
+        assert!(dir.join(&first).is_file());
+        assert_eq!(active_bind_file_name(&cfg), KEYBIND_FILE);
+
+        // Change the bindings, save another profile, then switch to it.
+        let mut changed = UiBindings::load(&cfg).unwrap();
+        changed.entries.insert(7100, vec![vec![KeyToken::Up, KeyToken::Attack]]);
+        changed.save(&cfg).unwrap();
+        let second = create_profile(&cfg, "2").unwrap();
+        apply_profile(&cfg, &second).unwrap();
+        assert_eq!(active_bind_file_name(&cfg), second);
+
+        // Edits after the switch land in the active profile file only.
+        let mut active = UiBindings::load(&cfg).unwrap();
+        assert_eq!(active.entries[&7100], vec![vec![KeyToken::Up, KeyToken::Attack]]);
+        active
+            .entries
+            .insert(7100, vec![vec![KeyToken::Jump, KeyToken::Crouch]]);
+        active.save(&cfg).unwrap();
+        let second_text = std::fs::read_to_string(dir.join(&second)).unwrap();
+        let second_saved = UiBindings::parse(&second_text).unwrap();
+        assert_eq!(
+            second_saved.entries[&7100],
+            vec![vec![KeyToken::Jump, KeyToken::Crouch]]
+        );
+        let first_text = std::fs::read_to_string(dir.join(&first)).unwrap();
+        let first_saved = UiBindings::parse(&first_text).unwrap();
+        assert_eq!(
+            first_saved.entries[&7100],
+            vec![vec![KeyToken::Interact, KeyToken::Interact]]
+        );
+
+        // Backups and other JSONs never show up as profiles.
+        std::fs::write(dir.join("battle_instinct_keybinds1.json.bak"), "{}").unwrap();
+        std::fs::write(dir.join("unrelated.json"), "{}").unwrap();
+        let listed = list_profiles(&cfg);
+        assert!(listed.contains(&KEYBIND_FILE.to_string()));
+        assert!(listed.contains(&first));
+        assert!(listed.contains(&second));
+        assert!(!listed.iter().any(|name| name.ends_with(".bak")));
+        assert_eq!(listed.len(), 3);
+
+        // Rename follows the pointer, delete falls back to the default.
+        let renamed = rename_profile(&cfg, &second, "主号").unwrap();
+        assert_eq!(renamed, "battle_instinct_keybinds主号.json");
+        assert_eq!(active_bind_file_name(&cfg), renamed);
+        assert!(!dir.join(&second).exists());
+        delete_profile(&cfg, &renamed).unwrap();
+        assert!(!dir.join(&renamed).exists());
+        assert_eq!(active_bind_file_name(&cfg), KEYBIND_FILE);
+        assert!(UiBindings::load(&cfg).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_profile_folder_is_migrated_on_load() {
+        let dir = temp_dir("profiles-legacy");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "").unwrap();
+        let legacy = dir.join("battle_instinct_profiles");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("主号.json"), r#"{"version":3,"bindings":[]}"#).unwrap();
+        std::fs::write(legacy.join("主号.json.bak"), "{}").unwrap();
+
+        UiBindings::load(&cfg).unwrap();
+
+        assert!(dir.join("battle_instinct_keybinds主号.json").is_file());
+        assert!(!dir.join("battle_instinct_keybinds主号.json.bak").is_file());
+        // Non-JSON leftovers stay behind; only the profile itself moves.
+        assert!(legacy.join("主号.json.bak").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn profile_file_names_and_validation() {
+        assert_eq!(profile_suffix("battle_instinct_keybinds.json"), Some(""));
+        assert_eq!(profile_suffix("battle_instinct_keybinds2.json"), Some("2"));
+        assert_eq!(profile_suffix("battle_instinct_keybinds主号.json"), Some("主号"));
+        assert_eq!(profile_suffix("battle_instinct_keybinds.json.bak"), None);
+        assert_eq!(profile_suffix("unrelated.json"), None);
+        assert_eq!(profile_file_name(""), "battle_instinct_keybinds.json");
+        assert_eq!(profile_file_name("3"), "battle_instinct_keybinds3.json");
+
+        assert!(sanitize_profile_name("   ").is_err());
+        assert!(sanitize_profile_name("a/b").is_err());
+        assert!(sanitize_profile_name("a:b").is_err());
+        assert!(sanitize_profile_name("current").is_err());
+        assert!(sanitize_profile_name("x".repeat(21).as_str()).is_err());
+        assert_eq!(sanitize_profile_name(" 主号 build ").unwrap(), "主号 build");
     }
 
     #[test]

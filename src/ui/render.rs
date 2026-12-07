@@ -402,6 +402,136 @@ impl UiPainter {
             );
         }
 
+        // Keybind profiles: selector + apply, then name + new/delete.
+        text(
+            hdc,
+            l.profile_title,
+            i18n::pick("存档：", "Profile:"),
+            (16 * scale / 100).clamp(12, 24),
+            MUTED,
+            false,
+            false,
+            false,
+        );
+        text(
+            hdc,
+            l.profile_prev,
+            "<",
+            (22 * scale / 100).clamp(16, 30),
+            if editor.profiles.is_empty() { MUTED } else { GOLD_BRIGHT },
+            true,
+            true,
+            false,
+        );
+        let selected = editor.selected_profile();
+        fill(hdc, l.profile_current, PANEL);
+        frame(hdc, l.profile_current, GOLD, 1);
+        let profile_label = match selected {
+            Some(file) if editor.is_active_profile(file) => {
+                format!("{} · {}", Editor::profile_label(file), i18n::pick("当前", "active"))
+            }
+            Some(file) => Editor::profile_label(file),
+            None => i18n::pick("（无存档）", "(no profile)").to_string(),
+        };
+        text(
+            hdc,
+            Rect::new(
+                l.profile_current.l + 8,
+                l.profile_current.t,
+                l.profile_current.r - 8,
+                l.profile_current.b,
+            ),
+            &profile_label,
+            (16 * scale / 100).clamp(12, 24),
+            if selected.is_some() { TEXT } else { MUTED },
+            true,
+            true,
+            false,
+        );
+        text(
+            hdc,
+            l.profile_next,
+            ">",
+            (22 * scale / 100).clamp(16, 30),
+            if editor.profiles.is_empty() { MUTED } else { GOLD_BRIGHT },
+            true,
+            true,
+            false,
+        );
+        small_button(
+            hdc,
+            l.profile_apply,
+            i18n::pick("应用存档", "Apply"),
+            scale,
+            if selected.is_some() { GREEN } else { DISABLED_BG },
+            if selected.is_some() { TEXT } else { DISABLED_TEXT },
+        );
+        text(
+            hdc,
+            l.profile_name_label,
+            i18n::pick("存档名：", "Name:"),
+            (16 * scale / 100).clamp(12, 24),
+            MUTED,
+            false,
+            false,
+            false,
+        );
+        fill(hdc, l.profile_name_input, PANEL_2);
+        let name_active = editor.profile_name_is_active();
+        frame(
+            hdc,
+            l.profile_name_input,
+            if name_active { GOLD_BRIGHT } else { GOLD },
+            if name_active { 2 } else { 1 },
+        );
+        let name_value = if editor.profile_name_text().is_empty() {
+            if name_active {
+                i18n::pick("输入名称…", "Type a name…").to_string()
+            } else {
+                i18n::pick("输入名称（留空自动命名）", "Name (blank = auto)").to_string()
+            }
+        } else if name_active {
+            format!("{}|", editor.profile_name_text())
+        } else {
+            editor.profile_name_text().to_string()
+        };
+        text(
+            hdc,
+            Rect::new(
+                l.profile_name_input.l + 8,
+                l.profile_name_input.t,
+                l.profile_name_input.r - 8,
+                l.profile_name_input.b,
+            ),
+            &name_value,
+            (15 * scale / 100).clamp(12, 22),
+            if editor.profile_name_text().is_empty() && !name_active {
+                MUTED
+            } else {
+                TEXT
+            },
+            true,
+            false,
+            false,
+        );
+        small_button(hdc, l.profile_new, i18n::pick("新建存档", "New"), scale, GREEN, TEXT);
+        small_button(
+            hdc,
+            l.profile_rename,
+            i18n::pick("重命名", "Rename"),
+            scale,
+            PANEL_2,
+            TEXT,
+        );
+        small_button(
+            hdc,
+            l.profile_delete,
+            i18n::pick("删除存档", "Delete"),
+            scale,
+            if selected.is_some() { RED } else { DISABLED_BG },
+            if selected.is_some() { TEXT } else { DISABLED_TEXT },
+        );
+
         for item in &l.grid {
             draw_grid_item(hdc, item, scale);
         }
@@ -505,6 +635,21 @@ impl UiPainter {
     }
 }
 
+fn small_button(hdc: HDC, rect: Rect, label: &str, scale: i32, bg: COLORREF, fg: COLORREF) {
+    fill(hdc, rect, bg);
+    frame(hdc, rect, GOLD, 1);
+    text(
+        hdc,
+        rect,
+        label,
+        (16 * scale / 100).clamp(12, 24),
+        fg,
+        true,
+        true,
+        false,
+    );
+}
+
 fn fill(hdc: HDC, rect: Rect, color: COLORREF) {
     let brush = unsafe { CreateSolidBrush(color) };
     let r = RECT {
@@ -595,12 +740,12 @@ pub(crate) fn panel_geometry(editor: &Editor, frame_w: i32, frame_h: i32) -> (i3
     let max_w = (frame_w - margin).max(1);
     let max_h = (frame_h - margin).max(1);
     let w = ((frame_w as f32 * 0.43).round() as i32).clamp(560.min(max_w), max_w);
-    let scheme_rows = editor.schemes.len().div_ceil(2).max(1) as i32;
-    let extra_scheme_height = (scheme_rows - 1) * 38;
-    // Three global combo-window rows (pair / first-middle / middle-tail).
-    let extra_window_height = 3 * 42 + 8;
+    // Size the panel from the measured content so the bottom buttons/status line
+    // always sit below the key grid (window + profile rows made this tighter).
+    let probe = layout(editor, w, max_h);
+    let needed = probe.footnote.b + 90;
     let base_h = (frame_h as f32 * 0.74).round() as i32;
-    let h = (base_h + extra_scheme_height + extra_window_height).clamp(620.min(max_h), max_h);
+    let h = needed.max(base_h).clamp(560.min(max_h), max_h);
     let desired_x = frame_w - w - (frame_w as f32 * 0.015).round() as i32;
     let x = desired_x.clamp(0, (frame_w - w).max(0));
     let desired_y = (frame_h as f32 * 0.145).round() as i32;
