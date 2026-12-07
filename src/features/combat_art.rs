@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn queued_fire_waits_for_release_then_flushes_after_delay() {
-        let mut state = CombatArtState::new(Frames::standard(18), Frames::standard(18));
+        let mut state = CombatArtState::new(Frames::standard(18), Frames::standard(18), Frames::standard(60));
         state.queued_art = Some((SAKURA_DANCE, ArtToken::Attack));
         state.queue_flush_left = 2;
         state.queue_flush_skip_tick = true;
@@ -202,9 +202,9 @@ pub struct CombatArtState {
 }
 
 impl CombatArtState {
-    pub fn new(rl_combo_max_age: Frames, tool_combo_max_age: Frames) -> Self {
+    pub fn new(pair_window: Frames, stage_window: Frames, tail_window: Frames) -> Self {
         Self {
-            combo: ComboWindow::new(rl_combo_max_age, tool_combo_max_age),
+            combo: ComboWindow::new(pair_window, stage_window, tail_window),
             cur_art: None,
             swapout_countdown: Countdown::zero(),
             attack_delay: 0,

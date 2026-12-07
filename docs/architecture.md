@@ -54,7 +54,8 @@
 - 每次按键边沿按长度 3 → 2 → 1 依次匹配**以本次按键结尾的连续后缀**，第一个"已绑定 + 上游键按住 + 分段窗口通过"的候选立即触发；未命中不消费任何历史，尾键自然成为下一轮首键。
 - 无主动过期：`begin_frame` 只做一次 `now += 1`，窗口用按下时间戳懒判定。
 - `config::ComboBindings` 是一张 4096 槽统一表（13 token × 4 bit × 3 位），值 `Release::{Art,Tool}`；招式和忍具共用，键位唯一性由插入冲突检测保证。内存从 arts/tools/tools3 三张表约 66 KB 降到 32 KB。
-- `Config::kind(key)` 只用于选窗口：忍具两键用 cfg 的 `忍具触发时限`，招式两键沿用 l/ r / e、f 各自的窗口；三键窗口两侧一致（0.3s + 1s）。
+- 匹配窗口只有三个，且**所有键位通用**（招式与忍具共用）：`连招双键时限`（首→尾，默认 0.3s）、`连招首中时限`（默认 0.3s）、`连招中尾时限`（默认 1s）。旧键名 `rl触发时限` / `忍具触发时限` 仍被解析，作为同一个双键窗口的别名。
+- 键位编辑器在「多段忍具触发时限」下方固定显示三行数值输入（双键 / 首中 / 中尾），招式与忍具编辑器都有；保存时若改过任一行，写入键位 JSON 顶层 `"combo_windows": {"pair_ms","stage_ms","tail_ms"}`，JSON 优先于 cfg 注释；没改过则不写，继续跟随 cfg。
 - `awaiting_*` 由配置期预计算的前缀掩码（`prefix1` 位图 + `prefix2` 144 位图）判定，O(1) 位运算，不再有"有 first 就算待续"的结构性误判。
 - `ProstheticState` 去掉 `tool_first/tool_middle` 及其 age、`classify_tool_tail` 等匹配代码，只保留槽位、多段锁、回默认、USE 注入；匹配结果由 `core.rs` 派发到 `arm_tool`。
 - 跨类别优先级由"忍具先处理"变为"最长后缀优先"；同一串键仍不可能同时属于两类（`apply_to_config` 冲突检测）。
@@ -64,9 +65,9 @@
 
 - `frame.rs` 的 `Frames::actual_at()` 改为 `u32` 运算并饱和，避免 `240` 帧 @ 300fps 这类长计时溢出 `u16`；`as_actual()` 统一四舍五入。
 - `Framerate` 不再在 30 个采样后永久冻结：每 60 帧继续采样，并跳过 `> max(3 × 预期, 2s)` 的暂停/加载窗口，支持游戏中途开关 FPS 解锁。
-- 玩家感知窗口全部按当前 FPS 缩放：`ComboWindow` 的 18/18/42 帧、三键中键→尾键 60 帧、rl 窗口与忍具两键窗口、排队延迟、忍具多段锁、心流持续时间。
+- 玩家感知窗口全部按当前 FPS 缩放：`ComboWindow` 的双键/首中/中尾三个窗口、排队延迟、忍具多段锁、心流持续时间。
 - 注入类帧数（`BLOCK_INJECTION_DURATION`、`ATTACK_SUPRESSION_DURATION`、`PROSTHETIC_SUPPRESSION_DURATION`、`tool_min_use`）保持游戏原生帧，不做墙钟缩放，与上游 `dec32/sekiro-battle-instinct` 一致。
-- 配置中的 `*_frames` 字段仍按 60fps 存储；`Config::rl_window()/tool_window()/art_queue_delay()/tool_lock()` 返回 `Frames`，在计时器启动时再换算，避免启动阶段采样器尚未就绪时把窗口锁死在 60fps。
+- 配置中的 `*_frames` 字段仍按 60fps 存储；`Config::pair_window()/stage_window()/tail_window()/art_queue_delay()/tool_lock()` 返回 `Frames`，在计时器启动时再换算，避免启动阶段采样器尚未就绪时把窗口锁死在 60fps。
 
 ## 启动诊断与安全模式
 

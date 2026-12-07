@@ -303,6 +303,56 @@ impl UiPainter {
             );
         }
 
+        let window_labels_text = [
+            i18n::pick("双键触发时限：", "Two-key window:"),
+            i18n::pick("首中触发时限：", "First→middle window:"),
+            i18n::pick("中尾触发时限：", "Middle→tail window:"),
+        ];
+        for (index, (label_rect, input_rect)) in l
+            .window_labels
+            .iter()
+            .copied()
+            .zip(l.window_inputs.iter().copied())
+            .enumerate()
+        {
+            let field = &editor.windows[index];
+            text(
+                hdc,
+                label_rect,
+                window_labels_text[index],
+                (16 * scale / 100).clamp(12, 24),
+                MUTED,
+                false,
+                false,
+                false,
+            );
+            fill(hdc, input_rect, PANEL_2);
+            let active = field.is_active();
+            frame(
+                hdc,
+                input_rect,
+                if active { GOLD_BRIGHT } else { GOLD },
+                if active { 2 } else { 1 },
+            );
+            let value = if field.text().is_empty() {
+                if active { "|" } else { "0" }.to_string()
+            } else if active {
+                format!("{}|", field.text())
+            } else {
+                field.text().to_string()
+            };
+            text(
+                hdc,
+                Rect::new(input_rect.l + 10, input_rect.t, input_rect.r - 10, input_rect.b),
+                &value,
+                (18 * scale / 100).clamp(14, 28),
+                TEXT,
+                true,
+                false,
+                false,
+            );
+        }
+
         let mode = editor.mode();
         let slots = editor.slots();
         for (i, rect) in l.slots.iter().copied().enumerate() {
@@ -547,8 +597,10 @@ pub(crate) fn panel_geometry(editor: &Editor, frame_w: i32, frame_h: i32) -> (i3
     let w = ((frame_w as f32 * 0.43).round() as i32).clamp(560.min(max_w), max_w);
     let scheme_rows = editor.schemes.len().div_ceil(2).max(1) as i32;
     let extra_scheme_height = (scheme_rows - 1) * 38;
+    // Three global combo-window rows (pair / first-middle / middle-tail).
+    let extra_window_height = 3 * 42 + 8;
     let base_h = (frame_h as f32 * 0.74).round() as i32;
-    let h = (base_h + extra_scheme_height).clamp(620.min(max_h), max_h);
+    let h = (base_h + extra_scheme_height + extra_window_height).clamp(620.min(max_h), max_h);
     let desired_x = frame_w - w - (frame_w as f32 * 0.015).round() as i32;
     let x = desired_x.clamp(0, (frame_w - w).max(0));
     let desired_y = (frame_h as f32 * 0.145).round() as i32;

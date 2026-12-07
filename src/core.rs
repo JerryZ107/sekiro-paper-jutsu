@@ -95,7 +95,7 @@ impl Mod {
         let emblem = Emblem::from_text(&cfg_text);
         let flow = Flow::from_text(&cfg_text);
         paper_guard::init_from_text(&cfg_text);
-        let combat_art = CombatArtState::new(config.rl_window(), config.tool_window());
+        let combat_art = CombatArtState::new(config.pair_window(), config.stage_window(), config.tail_window());
         install_physical_w_tracker();
         let mut modification = Mod {
             cfg_path: cfg_path.clone(),
@@ -387,7 +387,7 @@ impl Mod {
                 if self.prosthetic.intercept_lock_press(token, config) {
                     continue;
                 }
-                if let Some(key) = self.combat_art.combo.push_and_match(token, |key| config.kind(key)) {
+                if let Some(key) = self.combat_art.combo.push_and_match(token, |key| config.is_bound(key)) {
                     matched_key = Some(key);
                     break;
                 }

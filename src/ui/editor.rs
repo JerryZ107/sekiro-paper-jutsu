@@ -1,6 +1,106 @@
 use super::i18n;
 use crate::binding_validation::BindingValidationError;
 use crate::bindings::{BindingCategory, BindingSnapshot, BindingSource, KeyToken};
+use crate::config::ComboWindows;
+
+/// Number of global combo-window inputs shown in the editor.
+pub const WINDOW_FIELD_COUNT: usize = 3;
+
+/// One of the three global combo-window inputs, edited in seconds.
+#[derive(Clone, Debug)]
+pub struct WindowField {
+    text: String,
+    original: String,
+    active: bool,
+    replace_on_type: bool,
+}
+
+impl WindowField {
+    fn new(ms: u32) -> WindowField {
+        let text = format_window_ms(ms);
+        WindowField {
+            original: text.clone(),
+            text,
+            active: false,
+            replace_on_type: false,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.text != self.original
+    }
+
+    fn activate(&mut self) {
+        self.active = true;
+        self.replace_on_type = true;
+    }
+
+    fn deactivate(&mut self) {
+        self.active = false;
+        self.replace_on_type = false;
+    }
+
+    fn push_char(&mut self, value: char) {
+        if !value.is_ascii_digit() && value != '.' {
+            return;
+        }
+        if self.replace_on_type {
+            self.text.clear();
+            self.replace_on_type = false;
+        }
+        if value == '.' && self.text.contains('.') {
+            return;
+        }
+        if self.text.len() >= 6 {
+            return;
+        }
+        self.text.push(value);
+    }
+
+    fn backspace(&mut self) {
+        if self.replace_on_type {
+            self.text.clear();
+            self.replace_on_type = false;
+        } else {
+            self.text.pop();
+        }
+    }
+
+    fn parse_ms(&self) -> Result<u32, String> {
+        let value = self.text.trim().trim_end_matches('s').trim();
+        let secs = value.parse::<f32>().map_err(|_| window_error())?;
+        if !secs.is_finite() || !(0.01..=5.0).contains(&secs) {
+            return Err(window_error());
+        }
+        Ok((secs * 1000.0).round() as u32)
+    }
+}
+
+fn window_error() -> String {
+    i18n::pick(
+        "连招时限格式无效，请输入 0.01–5 之间的秒数",
+        "Invalid combo window; enter seconds from 0.01 to 5.",
+    )
+    .to_string()
+}
+
+fn format_window_ms(ms: u32) -> String {
+    let text = format!("{:.2}", ms as f32 / 1000.0);
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingMode {
@@ -137,6 +237,8 @@ pub struct Editor {
     tool_lock_override: bool,
     pub tool_lock_active: bool,
     tool_lock_replace_on_type: bool,
+    /// Global combo-window inputs (pair / first-middle / middle-tail), seconds.
+    pub windows: [WindowField; WINDOW_FIELD_COUNT],
     pub modal: Option<Modal>,
     pub snapshot: BindingSnapshot,
 }
@@ -167,6 +269,11 @@ impl Editor {
             String::new()
         };
         let tool_lock_override = category == BindingCategory::Prosthetic && snapshot.has_tool_lock_override(uid);
+        let windows = [
+            WindowField::new(snapshot.combo_windows.pair_ms),
+            WindowField::new(snapshot.combo_windows.stage_ms),
+            WindowField::new(snapshot.combo_windows.tail_ms),
+        ];
         Some(Editor {
             uid,
             name,
@@ -182,13 +289,16 @@ impl Editor {
             tool_lock_override,
             tool_lock_active: false,
             tool_lock_replace_on_type: false,
+            windows,
             modal: None,
             snapshot,
         })
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.schemes != self.original || self.tool_lock_text != self.tool_lock_original_text
+        self.schemes != self.original
+            || self.tool_lock_text != self.tool_lock_original_text
+            || self.windows.iter().any(WindowField::is_dirty)
     }
 
     pub fn has_tool_lock_setting(&self) -> bool {
@@ -205,6 +315,7 @@ impl Editor {
 
     pub fn activate_tool_lock(&mut self) {
         if self.has_tool_lock_setting() {
+            self.deactivate_windows();
             self.tool_lock_active = true;
             self.tool_lock_replace_on_type = true;
         }
@@ -276,6 +387,60 @@ impl Editor {
         let original_ms = parse_tool_lock_ms_text(&self.tool_lock_original_text).unwrap_or(ms);
         if ms != original_ms || self.tool_lock_override {
             Ok(Some(ms))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Index of the combo-window input that currently has keyboard focus.
+    pub fn active_window(&self) -> Option<usize> {
+        self.windows.iter().position(WindowField::is_active)
+    }
+
+    pub fn activate_window(&mut self, index: usize) {
+        self.deactivate_tool_lock();
+        for (i, field) in self.windows.iter_mut().enumerate() {
+            if i == index {
+                field.activate();
+            } else {
+                field.deactivate();
+            }
+        }
+    }
+
+    pub fn deactivate_windows(&mut self) {
+        for field in &mut self.windows {
+            field.deactivate();
+        }
+    }
+
+    pub fn push_window_char(&mut self, value: char) {
+        if let Some(index) = self.active_window() {
+            self.windows[index].push_char(value);
+        }
+    }
+
+    pub fn backspace_window(&mut self) {
+        if let Some(index) = self.active_window() {
+            self.windows[index].backspace();
+        }
+    }
+
+    /// Parse the three inputs into the value persisted in the keybind JSON.
+    pub fn window_save_ms(&self) -> Result<ComboWindows, String> {
+        Ok(ComboWindows {
+            pair_ms: self.windows[0].parse_ms()?,
+            stage_ms: self.windows[1].parse_ms()?,
+            tail_ms: self.windows[2].parse_ms()?,
+        })
+    }
+
+    /// `Some(windows)` only when the player actually edited a window row, so an
+    /// untouched save keeps following the cfg comments.
+    pub fn window_save_value(&self) -> Result<Option<ComboWindows>, String> {
+        let windows = self.window_save_ms()?;
+        if self.windows.iter().any(WindowField::is_dirty) {
+            Ok(Some(windows))
         } else {
             Ok(None)
         }
@@ -684,6 +849,9 @@ pub struct Layout {
     pub slots: Vec<Rect>,
     pub tool_lock_label: Option<Rect>,
     pub tool_lock_input: Option<Rect>,
+    /// Global combo-window rows: pair / first-middle / middle-tail.
+    pub window_labels: Vec<Rect>,
+    pub window_inputs: Vec<Rect>,
     pub grid: Vec<GridItem>,
     pub save: Rect,
     pub reset: Rect,
@@ -781,8 +949,8 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
     );
 
     let lock_top = actions_top + 42;
-    let (tool_lock_label, tool_lock_input, slots_top) = if editor.has_tool_lock_setting() {
-        let input_w = 150;
+    let input_w = 150;
+    let (tool_lock_label, tool_lock_input, windows_top) = if editor.has_tool_lock_setting() {
         (
             Some(Rect::new(content_l, lock_top, content_r - input_w - 10, lock_top + 34)),
             Some(Rect::new(content_r - input_w, lock_top, content_r, lock_top + 34)),
@@ -791,6 +959,16 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
     } else {
         (None, None, lock_top)
     };
+    // Three global windows, one per row, shared by every binding.
+    let window_row = 42;
+    let mut window_labels = Vec::with_capacity(WINDOW_FIELD_COUNT);
+    let mut window_inputs = Vec::with_capacity(WINDOW_FIELD_COUNT);
+    for index in 0..WINDOW_FIELD_COUNT {
+        let top = windows_top + index as i32 * window_row;
+        window_labels.push(Rect::new(content_l, top, content_r - input_w - 10, top + 34));
+        window_inputs.push(Rect::new(content_r - input_w, top, content_r, top + 34));
+    }
+    let slots_top = windows_top + WINDOW_FIELD_COUNT as i32 * window_row + 8;
     let slots_h = 82;
     let slot_gap = 10;
     let n = editor.slots().len() as i32;
@@ -887,6 +1065,8 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
         slots,
         tool_lock_label,
         tool_lock_input,
+        window_labels,
+        window_inputs,
         grid,
         save,
         reset,
@@ -938,6 +1118,7 @@ mod tests {
             names,
             tool_lock_ms: Default::default(),
             tool_lock_override_ms: Default::default(),
+            combo_windows: ComboWindows::default(),
         }
     }
 
@@ -1176,6 +1357,65 @@ mod tests {
             e.push_tool_lock_char(ch);
         }
         assert!(e.tool_lock_save_value().is_err());
+    }
+
+    #[test]
+    fn combo_window_rows_are_shown_under_the_lock_row_and_parse_seconds() {
+        // Prosthetic editor: lock row, then the three window rows, then slots.
+        let mut e = editor(70500, vec![KeyToken::Interact, KeyToken::ProstheticUse]);
+        let l = layout(&e, 800, 900);
+        assert_eq!(l.window_inputs.len(), 3);
+        assert!(l.tool_lock_input.unwrap().b <= l.window_labels[0].t);
+        assert!(l.window_inputs[0].b <= l.window_labels[1].t);
+        assert!(l.window_inputs[2].b <= l.slots[0].t);
+
+        // Combat-art editor: same three rows, no lock row.
+        let art = editor(7100, vec![KeyToken::Interact, KeyToken::Attack]);
+        let l = layout(&art, 800, 900);
+        assert!(l.tool_lock_input.is_none());
+        assert_eq!(l.window_inputs.len(), 3);
+        assert!(l.window_inputs[2].b <= l.slots[0].t);
+
+        // Defaults come from the snapshot (ms -> seconds text).
+        assert_eq!(e.windows[0].text(), "0.3");
+        assert_eq!(e.windows[1].text(), "0.3");
+        assert_eq!(e.windows[2].text(), "1");
+
+        // Editing the first row replaces its text on the first keystroke.
+        e.activate_window(0);
+        for ch in "0.45".chars() {
+            e.push_window_char(ch);
+        }
+        assert_eq!(e.windows[0].text(), "0.45");
+        assert!(e.is_dirty());
+        let windows = e.window_save_ms().unwrap();
+        assert_eq!(windows.pair_ms, 450);
+        assert_eq!(windows.stage_ms, 300);
+        assert_eq!(windows.tail_ms, 1000);
+
+        // Focusing the lock row drops the window focus and vice versa.
+        e.activate_tool_lock();
+        assert!(e.active_window().is_none());
+        e.activate_window(2);
+        assert!(!e.tool_lock_is_active());
+        assert_eq!(e.active_window(), Some(2));
+    }
+
+    #[test]
+    fn combo_window_inputs_reject_out_of_range_values() {
+        let mut e = editor(7100, vec![KeyToken::Interact, KeyToken::Attack]);
+        e.activate_window(0);
+        for ch in "5.01".chars() {
+            e.push_window_char(ch);
+        }
+        assert!(e.window_save_ms().is_err());
+
+        let mut e = editor(7100, vec![KeyToken::Interact, KeyToken::Attack]);
+        e.activate_window(0);
+        for ch in "0.001".chars() {
+            e.push_window_char(ch);
+        }
+        assert!(e.window_save_ms().is_err());
     }
 
     #[test]

@@ -124,6 +124,24 @@ pub(crate) fn on_key(hwnd: HWND, vk: u32) -> bool {
         {
             let mut state = lock_state();
             if let Some(editor) = state.editor.as_mut() {
+                if editor.active_window().is_some() {
+                    let handled = if vk == VK_BACK.0 as u32 {
+                        editor.backspace_window();
+                        true
+                    } else if vk == VK_RETURN.0 as u32 {
+                        editor.deactivate_windows();
+                        true
+                    } else if vk == VK_ESCAPE.0 as u32 {
+                        editor.deactivate_windows();
+                        true
+                    } else {
+                        false
+                    };
+                    if handled {
+                        paint_worker::request_repaint();
+                        return true;
+                    }
+                }
                 if editor.tool_lock_is_active() {
                     let handled = if vk == VK_BACK.0 as u32 {
                         editor.backspace_tool_lock();
@@ -173,10 +191,14 @@ pub(crate) fn on_char(value: char) {
         let Some(editor) = state.editor.as_mut() else {
             return;
         };
-        if !editor.tool_lock_is_active() {
+        if editor.active_window().is_none() && !editor.tool_lock_is_active() {
             return;
         }
-        editor.push_tool_lock_char(value);
+        if editor.active_window().is_some() {
+            editor.push_window_char(value);
+        } else {
+            editor.push_tool_lock_char(value);
+        }
         true
     };
     if changed {
@@ -380,6 +402,12 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
         return ClickAction::None;
     }
 
+    for (index, rect) in l.window_inputs.iter().copied().enumerate() {
+        if rect.contains(x, y) {
+            editor.activate_window(index);
+            return ClickAction::None;
+        }
+    }
     if let Some(input) = l.tool_lock_input {
         if input.contains(x, y) {
             editor.activate_tool_lock();
@@ -388,6 +416,9 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
     }
     if editor.tool_lock_is_active() {
         editor.deactivate_tool_lock();
+    }
+    if editor.active_window().is_some() {
+        editor.deactivate_windows();
     }
 
     for (index, rect) in l.scheme_buttons.iter().copied().enumerate() {
@@ -480,6 +511,10 @@ fn save_editor(state: &mut UiState) {
             editor.show_message(&message);
             return;
         }
+        if let Err(message) = editor.window_save_ms() {
+            editor.show_message(&message);
+            return;
+        }
 
         let schemes = editor.all_keys();
         match editor.snapshot.validate_scheme_set(editor.uid, &schemes) {
@@ -530,6 +565,20 @@ fn save_editor_schemes(state: &mut UiState, schemes: Vec<Vec<KeyToken>>, overwri
             }
         }
     };
+    let windows = {
+        let Some(editor) = state.editor.as_ref() else {
+            return;
+        };
+        match editor.window_save_value() {
+            Ok(value) => value,
+            Err(message) => {
+                if let Some(editor) = state.editor.as_mut() {
+                    editor.show_message(&message);
+                }
+                return;
+            }
+        }
+    };
     let result = {
         let Some(editor) = state.editor.as_ref() else {
             return;
@@ -543,6 +592,14 @@ fn save_editor_schemes(state: &mut UiState, schemes: Vec<Vec<KeyToken>>, overwri
 
     match result {
         Ok(()) => {
+            if let Some(windows) = windows {
+                if let Err(error) = bindings::save_combo_windows(&state.cfg_path, windows) {
+                    if let Some(editor) = state.editor.as_mut() {
+                        editor.show_message(&format!("{}: {error:#}", i18n::pick("保存失败", "Save failed"),));
+                    }
+                    return;
+                }
+            }
             let (uid, name, mode, scheme_count) = state
                 .editor
                 .as_ref()

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow};
 use crate::binding_validation::{BindingValidationError, validate_scheme, validate_scheme_set};
 
 use crate::{
-    config::{Config, Release, ToolFirst, ToolTail},
+    config::{ComboWindows, Config, MAX_COMBO_WINDOW_MS, MIN_COMBO_WINDOW_MS, Release, ToolFirst, ToolTail},
     input::{ArtToken, pack_tokens},
 };
 
@@ -199,6 +199,8 @@ pub struct UiBindings {
     pub entries: HashMap<u32, Vec<Vec<KeyToken>>>,
     /// Optional per-UID override for the prosthetic multi-hit lock, in ms.
     pub tool_lock_ms: HashMap<u32, u32>,
+    /// Global combo windows edited in-game, in ms; `None` = follow the cfg.
+    pub combo_windows: Option<ComboWindows>,
     pub disabled: HashSet<u32>,
 }
 
@@ -251,6 +253,7 @@ impl UiBindings {
             rest = &after[end + 1..];
         }
         out.disabled = parse_disabled_field(text);
+        out.combo_windows = parse_combo_windows_field(text);
         out.entries.retain(|uid, _| !out.disabled.contains(uid));
         Ok(out)
     }
@@ -314,7 +317,17 @@ impl UiBindings {
         if !objects.is_empty() {
             text.push('\n');
         }
-        text.push_str("  ]\n}\n");
+        text.push_str("  ]");
+        if let Some(windows) = self.combo_windows {
+            text.push_str(",\n  \"combo_windows\": {\"pair_ms\":");
+            text.push_str(&windows.pair_ms.to_string());
+            text.push_str(",\"stage_ms\":");
+            text.push_str(&windows.stage_ms.to_string());
+            text.push_str(",\"tail_ms\":");
+            text.push_str(&windows.tail_ms.to_string());
+            text.push('}');
+        }
+        text.push_str("\n}\n");
 
         let tmp = path.with_extension("json.tmp");
         let backup = path.with_extension("json.bak");
@@ -329,8 +342,13 @@ impl UiBindings {
 }
 
 fn parse_tool_lock_ms_field(obj: &str) -> Option<u32> {
-    let pos = obj.find("\"tool_lock_ms\"")?;
-    let after = &obj[pos + "\"tool_lock_ms\"".len()..];
+    parse_ms_field(obj, "\"tool_lock_ms\"")
+}
+
+/// Read one `"name": 123` millisecond field from a JSON object body.
+fn parse_ms_field(obj: &str, name: &str) -> Option<u32> {
+    let pos = obj.find(name)?;
+    let after = &obj[pos + name.len()..];
     let colon = after.find(':')?;
     let digits: String = after[colon + 1..]
         .trim_start()
@@ -338,6 +356,38 @@ fn parse_tool_lock_ms_field(obj: &str) -> Option<u32> {
         .take_while(|ch| ch.is_ascii_digit())
         .collect();
     digits.parse().ok()
+}
+
+/// Global combo windows live at the top level of the keybind JSON:
+/// `"combo_windows": {"pair_ms":300,"stage_ms":300,"tail_ms":1000}`.
+fn parse_combo_windows_field(text: &str) -> Option<ComboWindows> {
+    let pos = text.find("\"combo_windows\"")?;
+    let after = &text[pos..];
+    let open = after.find('{')?;
+    let close = after[open..].find('}')?;
+    let obj = &after[open + 1..open + close];
+    let windows = ComboWindows {
+        pair_ms: parse_ms_field(obj, "\"pair_ms\"")?,
+        stage_ms: parse_ms_field(obj, "\"stage_ms\"")?,
+        tail_ms: parse_ms_field(obj, "\"tail_ms\"")?,
+    };
+    if windows.pair_ms < MIN_COMBO_WINDOW_MS
+        || windows.stage_ms < MIN_COMBO_WINDOW_MS
+        || windows.tail_ms < MIN_COMBO_WINDOW_MS
+        || windows.pair_ms > MAX_COMBO_WINDOW_MS
+        || windows.stage_ms > MAX_COMBO_WINDOW_MS
+        || windows.tail_ms > MAX_COMBO_WINDOW_MS
+    {
+        return None;
+    }
+    Some(windows)
+}
+
+/// Persist only the global combo windows, keeping every keybinding untouched.
+pub fn save_combo_windows(cfg_path: &Path, windows: ComboWindows) -> Result<()> {
+    let mut ui = UiBindings::load(cfg_path)?;
+    ui.combo_windows = Some(windows);
+    ui.save(cfg_path)
 }
 
 fn parse_uid_field(obj: &str) -> Option<u32> {
@@ -420,6 +470,8 @@ pub struct BindingSnapshot {
     pub tool_lock_ms: HashMap<u32, u32>,
     /// UIDs whose multi-hit lock is explicitly overridden by the JSON file.
     pub tool_lock_override_ms: HashSet<u32>,
+    /// Global combo windows currently in effect (milliseconds).
+    pub combo_windows: ComboWindows,
 }
 
 impl BindingSnapshot {
@@ -465,6 +517,7 @@ impl BindingSnapshot {
             names: parse_names(cfg_path),
             tool_lock_ms,
             tool_lock_override_ms,
+            combo_windows: ui.combo_windows.unwrap_or_else(|| ComboWindows::from_config(config)),
         }
     }
 
@@ -585,6 +638,11 @@ pub fn apply_to_config(config: &mut Config, ui: &UiBindings) -> Result<()> {
 
     for (uid, ms) in &ui.tool_lock_ms {
         config.tool_multi_lock_secs.insert(*uid, *ms as f32 / 1000.0);
+    }
+
+    // Global combo windows edited in-game win over the cfg comment defaults.
+    if let Some(windows) = ui.combo_windows {
+        windows.apply_to(config);
     }
 
     // One unified table for both categories: combat arts and prosthetics can
@@ -805,11 +863,62 @@ mod tests {
             names: HashMap::new(),
             tool_lock_ms: HashMap::new(),
             tool_lock_override_ms: HashSet::new(),
+            combo_windows: ComboWindows::default(),
         };
         let error = snap
             .validate_candidate(5200, &[KeyToken::Interact, KeyToken::Attack])
             .unwrap_err();
         assert_eq!(error.to_string(), "当前键位已被占用");
+    }
+
+    #[test]
+    fn combo_windows_roundtrip_and_apply_to_config() {
+        let dir = temp_dir("combo-windows");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "").unwrap();
+
+        let windows = ComboWindows {
+            pair_ms: 450,
+            stage_ms: 200,
+            tail_ms: 1500,
+        };
+        save_combo_windows(&cfg, windows).unwrap();
+
+        let ui = UiBindings::load(&cfg).unwrap();
+        assert_eq!(ui.combo_windows, Some(windows));
+
+        let mut config = Config::default();
+        apply_to_config(&mut config, &ui).unwrap();
+        assert_eq!(config.pair_combo_max_age, 27);
+        assert_eq!(config.stage_combo_max_age, 12);
+        assert_eq!(config.tail_combo_max_age, 90);
+
+        // The editor reads the same effective values back.
+        let snapshot = BindingSnapshot::load(&cfg).unwrap();
+        assert_eq!(snapshot.combo_windows, windows);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_combo_windows_in_json_fall_back_to_the_cfg() {
+        let dir = temp_dir("combo-windows-invalid");
+        let cfg = dir.join("battle_instinct.cfg");
+        std::fs::write(&cfg, "# 连招双键时限: 0.4s\n").unwrap();
+        std::fs::write(
+            UiBindings::path_for_cfg(&cfg),
+            r#"{"version":3,"bindings":[],"combo_windows":{"pair_ms":0,"stage_ms":300,"tail_ms":1000}}"#,
+        )
+        .unwrap();
+
+        let ui = UiBindings::load(&cfg).unwrap();
+        assert_eq!(ui.combo_windows, None);
+        let mut config = Config::open(&cfg).unwrap();
+        apply_to_config(&mut config, &ui).unwrap();
+        assert_eq!(config.pair_combo_max_age, 24);
+
+        let snapshot = BindingSnapshot::load(&cfg).unwrap();
+        assert_eq!(snapshot.combo_windows.pair_ms, 400);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1143,7 +1252,9 @@ mod tests {
         for (uid, schemes) in &ui.entries {
             for keys in schemes {
                 let tokens: Vec<ArtToken> = keys.iter().map(|key| key.to_combo_token().unwrap()).collect();
-                let resolved = config.resolve(pack_tokens(&tokens)).expect("preset scheme must be bound");
+                let resolved = config
+                    .resolve(pack_tokens(&tokens))
+                    .expect("preset scheme must be bound");
                 assert_eq!(resolved.uid(), *uid, "scheme {keys:?} resolved to the wrong UID");
             }
         }

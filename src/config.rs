@@ -1,10 +1,6 @@
 use std::{collections::HashMap, fs, io, path::Path};
 
-use crate::{
-    frame::Frames,
-    game::UID,
-    input::{BindingKind, unpack_tokens},
-};
+use crate::{frame::Frames, game::UID, input::unpack_tokens};
 
 /// Tail key of a prosthetic combo: `q`/`t`, or `r`/`l`/`e`/`f`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -90,6 +86,11 @@ impl ComboBindings {
         self.entries[key as usize]
     }
 
+    #[inline(always)]
+    pub fn is_bound(&self, key: u16) -> bool {
+        self.entries[key as usize].is_some()
+    }
+
     pub fn insert(&mut self, key: u16, release: Release) -> Option<Release> {
         self.entries[key as usize].replace(release)
     }
@@ -144,17 +145,73 @@ impl ComboBindings {
     }
 }
 
-/// Default `rl` (Block→Attack) combo window in seconds @60fps.
-pub const DEFAULT_RL_WINDOW_SECS: f32 = 0.3;
-/// Default two-key prosthetic window (first → q/t) in seconds @60fps (~18 frames).
-pub const DEFAULT_TOOL_TRIGGER_WINDOW_SECS: f32 = 0.3;
+/// The three global combo windows in milliseconds, i.e. the unit the in-game
+/// editor and the keybind JSON use. `Config` keeps them as 60 fps frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComboWindows {
+    pub pair_ms: u32,
+    pub stage_ms: u32,
+    pub tail_ms: u32,
+}
+
+impl Default for ComboWindows {
+    fn default() -> Self {
+        ComboWindows {
+            pair_ms: seconds_to_ms(DEFAULT_PAIR_WINDOW_SECS),
+            stage_ms: seconds_to_ms(DEFAULT_STAGE_WINDOW_SECS),
+            tail_ms: seconds_to_ms(DEFAULT_TAIL_WINDOW_SECS),
+        }
+    }
+}
+
+impl ComboWindows {
+    /// Window values currently in effect for `config` (frames -> ms).
+    pub fn from_config(config: &Config) -> ComboWindows {
+        ComboWindows {
+            pair_ms: frames_to_ms(config.pair_combo_max_age),
+            stage_ms: frames_to_ms(config.stage_combo_max_age),
+            tail_ms: frames_to_ms(config.tail_combo_max_age),
+        }
+    }
+
+    pub fn apply_to(self, config: &mut Config) {
+        config.pair_combo_max_age = ms_to_frames(self.pair_ms);
+        config.stage_combo_max_age = ms_to_frames(self.stage_ms);
+        config.tail_combo_max_age = ms_to_frames(self.tail_ms);
+    }
+}
+
+fn seconds_to_ms(secs: f32) -> u32 {
+    (secs * 1000.0).round() as u32
+}
+
+fn frames_to_ms(frames: u16) -> u32 {
+    // Round to the nearest millisecond at 60 fps.
+    (u32::from(frames) * 1000 + 30) / 60
+}
+
+fn ms_to_frames(ms: u32) -> u16 {
+    ((ms as f32 * RL_WINDOW_FPS / 1000.0).round().clamp(1.0, 300.0)) as u16
+}
+
+/// Smallest accepted combo window in milliseconds (0.01s).
+pub const MIN_COMBO_WINDOW_MS: u32 = 10;
+/// Largest accepted combo window in milliseconds (5s).
+pub const MAX_COMBO_WINDOW_MS: u32 = 5000;
+
+/// Default two-key combo window (first → last key) in seconds @60fps.
+pub const DEFAULT_PAIR_WINDOW_SECS: f32 = 0.3;
+/// Default three-key first → middle window in seconds @60fps.
+pub const DEFAULT_STAGE_WINDOW_SECS: f32 = 0.3;
+/// Default three-key middle → tail window in seconds @60fps.
+pub const DEFAULT_TAIL_WINDOW_SECS: f32 = 1.0;
 /// After releasing the last art key, wait this long before flushing a queued art (@60fps).
 pub const DEFAULT_ART_QUEUE_DELAY_SECS: f32 = 0.3;
 const RL_WINDOW_FPS: f32 = 60.0;
 
 /// Convert cfg seconds to frame budget (same 60fps basis as other combo windows).
-pub fn rl_window_secs_to_frames(secs: f32) -> u16 {
-    (secs * RL_WINDOW_FPS).round().clamp(1.0, 120.0) as u16
+pub fn combo_window_secs_to_frames(secs: f32) -> u16 {
+    (secs * RL_WINDOW_FPS).round().clamp(1.0, 300.0) as u16
 }
 
 /// Queue flush delay frames; `0s` = flush on the same frame busy ends.
@@ -181,10 +238,13 @@ pub struct Config {
     pub tool_on_t: Option<UID>,
     /// Unique bare-`q` prosthetic (same fire style as bare `t`; does not become return-default).
     pub tool_on_q: Option<UID>,
-    /// `rl` only: max frames after `r` edge to press `l` while still holding `r` (@60fps).
-    pub rl_combo_max_age: u16,
-    /// Two-key prosthetic: max frames between first key and q/t (@60fps).
-    pub tool_combo_max_age: u16,
+    /// Two-key combos (arts and prosthetics alike): max frames between the
+    /// first and the last key (@60fps).
+    pub pair_combo_max_age: u16,
+    /// Three-key combos: max frames between the first and the middle key.
+    pub stage_combo_max_age: u16,
+    /// Three-key combos: max frames between the middle and the last key.
+    pub tail_combo_max_age: u16,
     /// After last-key release, frames before flushing a queued combat art (@60fps).
     pub art_queue_delay_frames: u16,
     /// Startup progress console (`# 启动信息print窗口`).
@@ -205,14 +265,10 @@ impl Config {
         self.combos.get(key)
     }
 
-    /// Release kind of a packed key; None = unbound. The matcher uses it to
-    /// pick the two-key window (prosthetic tool window vs. combat-art window).
+    /// Whether a packed key sequence is bound.
     #[inline(always)]
-    pub fn kind(&self, key: u16) -> Option<BindingKind> {
-        self.combos.get(key).map(|release| match release {
-            Release::Art(_) => BindingKind::Art,
-            Release::Tool(_) => BindingKind::Tool,
-        })
+    pub fn is_bound(&self, key: u16) -> bool {
+        self.combos.is_bound(key)
     }
 
     /// Insert one binding; returns the previous binding for the same sequence.
@@ -224,12 +280,16 @@ impl Config {
     /// The cfg fields below are stored as 60 fps frame budgets. These
     /// accessors return them as `Frames` so callers scale them to the measured
     /// game framerate instead of hard-coding 60 fps behaviour.
-    pub fn rl_window(&self) -> Frames {
-        Frames::standard(self.rl_combo_max_age)
+    pub fn pair_window(&self) -> Frames {
+        Frames::standard(self.pair_combo_max_age)
     }
 
-    pub fn tool_window(&self) -> Frames {
-        Frames::standard(self.tool_combo_max_age)
+    pub fn stage_window(&self) -> Frames {
+        Frames::standard(self.stage_combo_max_age)
+    }
+
+    pub fn tail_window(&self) -> Frames {
+        Frames::standard(self.tail_combo_max_age)
     }
 
     pub fn art_queue_delay(&self) -> Frames {
@@ -263,8 +323,9 @@ impl Default for Config {
             combos: ComboBindings::new(),
             tool_on_t: None,
             tool_on_q: None,
-            rl_combo_max_age: rl_window_secs_to_frames(DEFAULT_RL_WINDOW_SECS),
-            tool_combo_max_age: rl_window_secs_to_frames(DEFAULT_TOOL_TRIGGER_WINDOW_SECS),
+            pair_combo_max_age: combo_window_secs_to_frames(DEFAULT_PAIR_WINDOW_SECS),
+            stage_combo_max_age: combo_window_secs_to_frames(DEFAULT_STAGE_WINDOW_SECS),
+            tail_combo_max_age: combo_window_secs_to_frames(DEFAULT_TAIL_WINDOW_SECS),
             art_queue_delay_frames: art_queue_delay_secs_to_frames(DEFAULT_ART_QUEUE_DELAY_SECS),
             boot_console: false,
             tool_multi_lock_secs: HashMap::new(),
@@ -276,12 +337,16 @@ impl<S: AsRef<str>> From<S> for Config {
     fn from(value: S) -> Config {
         let mut config = Config::default();
         for line in value.as_ref().lines() {
-            if let Some(secs) = parse_rl_window_comment(line) {
-                config.rl_combo_max_age = rl_window_secs_to_frames(secs);
+            if let Some(secs) = parse_pair_window_comment(line) {
+                config.pair_combo_max_age = combo_window_secs_to_frames(secs);
                 continue;
             }
-            if let Some(secs) = parse_tool_trigger_window_comment(line) {
-                config.tool_combo_max_age = rl_window_secs_to_frames(secs);
+            if let Some(secs) = parse_stage_window_comment(line) {
+                config.stage_combo_max_age = combo_window_secs_to_frames(secs);
+                continue;
+            }
+            if let Some(secs) = parse_tail_window_comment(line) {
+                config.tail_combo_max_age = combo_window_secs_to_frames(secs);
                 continue;
             }
             if let Some(secs) = parse_art_queue_delay_comment(line) {
@@ -299,14 +364,32 @@ impl<S: AsRef<str>> From<S> for Config {
     }
 }
 
-/// `# rl触发时限: 0.1s` or `# rl window: 0.1s` (optional trailing `s`).
-fn parse_rl_window_comment(line: &str) -> Option<f32> {
-    parse_window_secs_comment(line, &["rl触发时限", "rl window"], false)
+/// `# 连招双键时限: 0.3s` / `# combo pair window: 0.3s`. The old `rl触发时限` and
+/// `忍具触发时限` names are accepted as aliases: every two-key binding now shares
+/// one window, so they all write the same value.
+fn parse_pair_window_comment(line: &str) -> Option<f32> {
+    parse_window_secs_comment(
+        line,
+        &[
+            "连招双键时限",
+            "combo pair window",
+            "rl触发时限",
+            "rl window",
+            "忍具触发时限",
+            "tool trigger window",
+        ],
+        false,
+    )
 }
 
-/// `# 忍具触发时限: 0.3s` or `# tool trigger window: 0.3s` (optional trailing `s`).
-fn parse_tool_trigger_window_comment(line: &str) -> Option<f32> {
-    parse_window_secs_comment(line, &["忍具触发时限", "tool trigger window"], false)
+/// `# 连招首中时限: 0.3s` / `# combo first-middle window: 0.3s`.
+fn parse_stage_window_comment(line: &str) -> Option<f32> {
+    parse_window_secs_comment(line, &["连招首中时限", "combo first-middle window"], false)
+}
+
+/// `# 连招中尾时限: 1s` / `# combo middle-tail window: 1s`.
+fn parse_tail_window_comment(line: &str) -> Option<f32> {
+    parse_window_secs_comment(line, &["连招中尾时限", "combo middle-tail window"], false)
 }
 
 /// `# 武技排队等待: 0.3s` or `# art queue delay: 0.3s` (`0s` = flush immediately).
@@ -336,7 +419,7 @@ fn parse_window_secs_comment(line: &str, keys: &[&str], allow_zero: bool) -> Opt
 
 #[cfg(test)]
 mod test {
-    use crate::config::{Config, Release, rl_window_secs_to_frames};
+    use crate::config::{ComboWindows, Config, Release, combo_window_secs_to_frames};
     use crate::input::{ArtToken, pack_tokens};
 
     fn key(tokens: &[ArtToken]) -> u16 {
@@ -356,13 +439,46 @@ mod test {
     }
 
     #[test]
-    fn test_rl_window_comment() {
-        let config = Config::from("# rl触发时限: 0.2s\n7100  x  ee");
-        assert_eq!(config.rl_combo_max_age, 12);
+    fn three_combo_windows_are_configurable_and_shared() {
+        let config = Config::from(concat!(
+            "# 连招双键时限: 0.2s\n",
+            "# 连招首中时限: 0.25s\n",
+            "# 连招中尾时限: 1.5s\n",
+        ));
+        assert_eq!(config.pair_combo_max_age, 12);
+        assert_eq!(config.stage_combo_max_age, 15);
+        assert_eq!(config.tail_combo_max_age, 90);
 
-        let config = Config::from("# rl window: 0.15\n7700 Sakura rl");
-        assert_eq!(config.rl_combo_max_age, 9);
-        assert_eq!(config.rl_combo_max_age, rl_window_secs_to_frames(0.15));
+        assert_eq!(Config::default().pair_combo_max_age, 18);
+        assert_eq!(Config::default().stage_combo_max_age, 18);
+        assert_eq!(Config::default().tail_combo_max_age, 60);
+        assert_eq!(config.pair_window().as_standard(), 12);
+    }
+
+    #[test]
+    fn english_combo_window_keys_are_accepted() {
+        let config = Config::from(concat!(
+            "# combo pair window: 0.15\n",
+            "# combo first-middle window: 0.35\n",
+            "# combo middle-tail window: 2s\n",
+        ));
+        assert_eq!(config.pair_combo_max_age, 9);
+        assert_eq!(config.stage_combo_max_age, 21);
+        assert_eq!(config.tail_combo_max_age, 120);
+    }
+
+    #[test]
+    fn legacy_pair_window_keys_feed_the_shared_pair_window() {
+        // `rl触发时限` / `忍具触发时限` are aliases of the one pair window now.
+        let config = Config::from("# rl触发时限: 0.2s\n");
+        assert_eq!(config.pair_combo_max_age, 12);
+
+        let config = Config::from("# 忍具触发时限: 0.5s\n");
+        assert_eq!(config.pair_combo_max_age, 30);
+
+        let config = Config::from("# rl window: 0.15\n7700 Sakura rl\n");
+        assert_eq!(config.pair_combo_max_age, 9);
+        assert_eq!(config.pair_combo_max_age, combo_window_secs_to_frames(0.15));
     }
 
     #[test]
@@ -382,13 +498,10 @@ mod test {
     }
 
     #[test]
-    fn test_tool_trigger_window_comment() {
-        let config = Config::from("# 忍具触发时限: 0.5s\n70500 x t");
-        assert_eq!(config.tool_combo_max_age, 30);
-
-        let config = Config::from("# tool trigger window: 0.25\n70500 x t");
-        assert_eq!(config.tool_combo_max_age, 15);
-        assert_eq!(Config::default().tool_combo_max_age, 18);
+    fn legacy_pair_trigger_window_alias_is_rejected_when_zero() {
+        // A zero window is invalid for every combo stage; the default stays.
+        let config = Config::from("# 忍具触发时限: 0s\n70500 x t");
+        assert_eq!(config.pair_combo_max_age, 18);
     }
 
     #[test]
@@ -454,6 +567,23 @@ mod test {
         assert_eq!(prefix1 & ArtToken::ProstheticUse.bit(), 0);
         let index = (ArtToken::Up.index() as usize - 1) * 13 + (ArtToken::Right.index() as usize - 1);
         assert_ne!(prefix2[index / 64] & (1u64 << (index % 64)), 0);
+    }
+
+    #[test]
+    fn combo_windows_convert_between_ms_and_frames() {
+        let mut config = Config::default();
+        assert_eq!(ComboWindows::from_config(&config), ComboWindows::default());
+
+        let windows = ComboWindows {
+            pair_ms: 450,
+            stage_ms: 200,
+            tail_ms: 1500,
+        };
+        windows.apply_to(&mut config);
+        assert_eq!(config.pair_combo_max_age, 27);
+        assert_eq!(config.stage_combo_max_age, 12);
+        assert_eq!(config.tail_combo_max_age, 90);
+        assert_eq!(ComboWindows::from_config(&config), windows);
     }
 
     #[test]
