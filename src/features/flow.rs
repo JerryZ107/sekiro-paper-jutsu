@@ -282,6 +282,9 @@ pub struct Flow {
     config: FlowConfig,
     state: FlowState,
     warned_hook_unavailable: bool,
+    /// Previous-frame HP used by the "damage that bypassed the hook" watchdog.
+    /// Only maintained while a debug switch is on.
+    dbg_last_hp: Option<i32>,
 }
 
 impl Flow {
@@ -299,12 +302,23 @@ impl Flow {
             config,
             state: FlowState::default(),
             warned_hook_unavailable: false,
+            dbg_last_hp: None,
         }
     }
 
     pub fn tick(&mut self) {
+        let events = take_damage_events();
+
+        // Watchdog: damage that never reaches the damage-reaction hook (poison,
+        // burn, falling, scripted damage, or a hook the game bypassed) is
+        // invisible to the paper guard. Comparing HP across frames is the only
+        // way to tell "no mitigation because the hook never ran" apart from
+        // "no hit happened at all". Debug-only; one pointer read per frame.
+        if self.config.debug || crate::features::paper_guard::debug_enabled() {
+            self.watch_unhooked_hp_drop(&events);
+        }
+
         if !self.config.enabled {
-            let _ = take_damage_events();
             return;
         }
 
@@ -313,11 +327,9 @@ impl Flow {
                 self.warned_hook_unavailable = true;
                 log::error!("flow: direct damage hook is not active");
             }
-            let _ = take_damage_events();
             return;
         }
 
-        let events = take_damage_events();
         // Common case: no hit, no active timeout, and no per-frame debug trace.
         // Avoid resolving the player/module pointer chain and reading stamina.
         if events.is_empty() && !self.config.debug && self.state.timeout_left == 0 {
@@ -395,6 +407,25 @@ impl Flow {
                 max_stamina
             );
         }
+    }
+
+    fn watch_unhooked_hp_drop(&mut self, events: &[DamageEvent]) {
+        let Some(chr_data) = game::player_chr_data_module() else {
+            self.dbg_last_hp = None;
+            return;
+        };
+        let hp = unsafe { read_i32(chr_data, CURRENT_HP_OFFSET) };
+        let Some(prev) = self.dbg_last_hp else {
+            self.dbg_last_hp = Some(hp);
+            return;
+        };
+        let saw_hit = events.iter().any(|event| event.hp_drop > 0);
+        if hp < prev && prev > 0 && !saw_hit {
+            log::info!(
+                "PAPER_MISS_NO_HOOK hp={prev}->{hp} (HP dropped with no damage-reaction event)"
+            );
+        }
+        self.dbg_last_hp = Some(hp);
     }
 }
 

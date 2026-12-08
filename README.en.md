@@ -47,6 +47,8 @@ Incoming hit damage is divided into tiers based on its percentage of your maximu
 
 The boundary values 10%, 40% and 70% belong to the lower tier.
 
+Only **normal emblems** pay for mitigation. Temporary emblems (the kind refilled by the emblem-drift item) are never spent here and stay available for prosthetic tools; both the tier and the downgrade depend on the normal stock alone.
+
 When emblems are insufficient, the following fallback rules apply:
 
 | Current emblems | Incoming damage tier | Emblems spent | Damage reduction |

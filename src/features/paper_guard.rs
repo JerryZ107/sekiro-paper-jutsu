@@ -15,13 +15,17 @@
 //   tier 2, 1 doll  -> cost 1, reduce 30%
 //   0 dolls         -> no reduction
 //
-// Temporary paper dolls (goods id 1001) are spent before normal paper dolls
-// (goods id 1000).
+// Only normal paper dolls (goods id 1000) pay for a hit. Temporary paper dolls
+// (goods id 1001, fed by 纸人漂流) are never spent here: they stay available
+// for prosthetic tools. The tier table above is therefore applied to the normal
+// stock alone, so a short normal stock downgrades exactly as specified.
 //
-// The inventory is scanned by `inventory.rs`, one pass and cached. This module
-// only reads the cached stock and spends from the cached rows. In particular,
-// zero paper is a normal, persistent state: it must not be treated as a cache
-// miss that triggers a full rescan on every damage event.
+// The inventory is scanned by `inventory.rs`, one pass, and the row layout is
+// cached. The stock itself is re-read from those live rows on every hit
+// (`live_stock`), so a rebuilt inventory (save load, respawn, area change) can
+// never answer with the previous inventory's paper count. Zero paper is a
+// normal, persistent state: it must not be treated as a cache miss that
+// triggers a full rescan on every damage event.
 //
 //----------------------------------------------------------------------------
 
@@ -39,7 +43,11 @@ const PLAYER_CURRENT_HP_OFFSET: usize = 0x18;
 const PLAYER_MAX_HP_OFFSET: usize = 0x1c;
 const CHR_CURRENT_HP_OFFSET: usize = 0x130;
 
-const DAMAGE_INFO_SCAN_LEN: usize = 0x400;
+/// Longest field read here is `DAMAGE_INFO_TARGET_OFFSET_B + 8` (0x288).
+/// Probing the whole 0x400 range rejected any damage-info allocation that ends
+/// shortly before a page boundary, which silently disabled mitigation for that
+/// hit (and every retry, since the address was never cached).
+const DAMAGE_INFO_SCAN_LEN: usize = 0x2a0;
 const DAMAGE_INFO_HP_DAMAGE_OFFSET: usize = 0x1e0;
 const DAMAGE_INFO_TARGET_OFFSET_A: usize = 0x198;
 const DAMAGE_INFO_TARGET_OFFSET_B: usize = 0x280;
@@ -66,7 +74,8 @@ pub struct PendingHit {
     cost: u16,
     percent: u16,
     tier: Tier,
-    total_emblems: u16,
+    /// Normal paper dolls available before the hit (temporary ones excluded).
+    spendable_emblems: u16,
     temp_before: u16,
     normal_before: u16,
     max_hp: i32,
@@ -80,8 +89,10 @@ struct EmblemStock {
 }
 
 impl EmblemStock {
-    fn total(self) -> u16 {
-        self.temp.saturating_add(self.normal)
+    /// Paper dolls that may pay for a hit: normal only. Temporary dolls are
+    /// counted for the debug log but never spent on mitigation.
+    fn spendable(self) -> u16 {
+        self.normal
     }
 }
 
@@ -123,14 +134,21 @@ impl PaperGuard {
         guard
     }
 
-    fn read_stock(&self) -> EmblemStock {
-        // This takes the inventory mutex only when the cache is invalidated or
-        // the one-second pickup fallback is due.
-        let _ = inventory::ensure_fresh_for_damage();
-        let Some((temp, normal)) = inventory::stock_fast() else {
-            return EmblemStock::default();
-        };
-        EmblemStock { temp, normal }
+    fn read_stock(&self) -> Option<EmblemStock> {
+        // Read the rows, not the cached totals: a save load / respawn / area
+        // change can rebuild the inventory at the same address, which made a
+        // cached count (usually 0 right after loading) decide "no paper".
+        if let Some((temp, normal)) = inventory::live_stock() {
+            return Some(EmblemStock { temp, normal });
+        }
+        // The cached row layout no longer matches the inventory. Rescan once
+        // and retry before giving up on this hit.
+        if inventory::rescan_for_damage()
+            && let Some((temp, normal)) = inventory::live_stock()
+        {
+            return Some(EmblemStock { temp, normal });
+        }
+        None
     }
 }
 
@@ -141,16 +159,40 @@ pub fn init_from_text(text: &str) {
     }
 }
 
+/// True when the cfg switch `纸人减伤调试日志` is on. Other modules use it to
+/// keep their own diagnostics in sync with the paper-guard trace.
+pub fn debug_enabled() -> bool {
+    INSTANCE.get().is_some_and(|guard| guard.debug)
+}
+
 /// Called before the game's damage reaction function. Scales the HP-damage
 /// field in place and returns enough information to spend paper afterwards.
 pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<PendingHit> {
     let guard = INSTANCE.get()?;
-    if !guard.enabled.load(Ordering::Acquire) || damage_info.is_null() || hp_before <= 0 {
+    if !guard.enabled.load(Ordering::Acquire) {
+        return None;
+    }
+    if damage_info.is_null() {
+        if guard.debug {
+            log::info!("PAPER_SKIP info=null hp_before={hp_before}");
+        }
+        return None;
+    }
+    if hp_before <= 0 {
+        // The player's ChrDataModule could not be resolved (or the player is
+        // already dead). Without a valid "before" HP the guard cannot tell how
+        // much was actually lost, so it stays out of the way and logs it.
+        if guard.debug {
+            log::info!("PAPER_SKIP hp_before={hp_before} (no player chr data)");
+        }
         return None;
     }
     let damage_info_addr = damage_info as usize;
     if guard.last_damage_info.load(Ordering::Relaxed) != damage_info_addr {
         if !memory::is_valid_read_ptr(damage_info_addr, DAMAGE_INFO_SCAN_LEN) {
+            if guard.debug {
+                log::info!("PAPER_SKIP unreadable info={damage_info_addr:#x} len={DAMAGE_INFO_SCAN_LEN:#x}");
+            }
             return None;
         }
         guard.last_damage_info.store(damage_info_addr, Ordering::Relaxed);
@@ -159,20 +201,43 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
     let info = damage_info.cast::<u8>();
     let raw_damage = unsafe { memory::read_i32(info, DAMAGE_INFO_HP_DAMAGE_OFFSET) };
     if raw_damage <= 0 {
+        // No HP damage in the field the game applies (posture-only hit, or a
+        // damage type that carries its HP value somewhere else).
+        if guard.debug {
+            log::info!("PAPER_SKIP raw={raw_damage} hp_before={hp_before} info={damage_info_addr:#x}");
+        }
         return None;
     }
 
-    let player = game::player_ins()?;
+    let Some(player) = game::player_ins() else {
+        if guard.debug {
+            log::info!("PAPER_SKIP no player ins raw={raw_damage}");
+        }
+        return None;
+    };
     let player_addr = player as u64;
     let target_a = unsafe { read_u64(info, DAMAGE_INFO_TARGET_OFFSET_A) };
     let target_b = unsafe { read_u64(info, DAMAGE_INFO_TARGET_OFFSET_B) };
     if target_a != player_addr && target_b != player_addr {
+        if guard.debug {
+            log::info!(
+                "PAPER_SKIP target mismatch raw={raw_damage} info={damage_info_addr:#x} target_a={target_a:#x} target_b={target_b:#x} player={player_addr:#x}"
+            );
+        }
         return None;
     }
 
-    let player_data = game::player_data()?;
+    let Some(player_data) = game::player_data() else {
+        if guard.debug {
+            log::info!("PAPER_SKIP no player data raw={raw_damage}");
+        }
+        return None;
+    };
     let max_hp = unsafe { memory::read_u32(player_data as *const u8, PLAYER_MAX_HP_OFFSET) } as i32;
     if max_hp <= 0 {
+        if guard.debug {
+            log::info!("PAPER_SKIP max_hp={max_hp} raw={raw_damage}");
+        }
         return None;
     }
 
@@ -183,14 +248,25 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
         return None;
     };
 
-    let stock = guard.read_stock();
-    let Some(plan) = plan_for(tier, stock.total()) else {
+    let Some(stock) = guard.read_stock() else {
+        // The cached inventory image is not valid for the current inventory
+        // (loading screen, save just loaded, first hit after boot). Spending
+        // from an unknown stock could write a stale base, so the hit is not
+        // mitigated. This is logged separately from "really has 0 paper".
         if guard.debug {
             log::info!(
-                "PAPER_SKIP tier={tier:?} raw={raw_damage} maxHp={max_hp} temp={} normal={} total={}",
+                "PAPER_SKIP_NOSTOCK tier={tier:?} raw={raw_damage} (inventory cache not ready)"
+            );
+        }
+        return None;
+    };
+    let Some(plan) = plan_for(tier, stock.spendable()) else {
+        if guard.debug {
+            log::info!(
+                "PAPER_SKIP tier={tier:?} raw={raw_damage} maxHp={max_hp} temp={} normal={} spendable={}",
                 stock.temp,
                 stock.normal,
-                stock.total()
+                stock.spendable()
             );
         }
         return None;
@@ -201,10 +277,10 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
 
     if guard.debug {
         log::info!(
-            "PAPER_READY tier={tier:?} raw={raw_damage} maxHp={max_hp} temp={} normal={} total={} cost={} percent={} reduced={reduced_damage}",
+            "PAPER_READY tier={tier:?} raw={raw_damage} maxHp={max_hp} temp={} normal={} spendable={} cost={} percent={} reduced={reduced_damage}",
             stock.temp,
             stock.normal,
-            stock.total(),
+            stock.spendable(),
             plan.cost,
             plan.percent
         );
@@ -216,7 +292,7 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
         cost: plan.cost,
         percent: plan.percent,
         tier,
-        total_emblems: stock.total(),
+        spendable_emblems: stock.spendable(),
         temp_before: stock.temp,
         normal_before: stock.normal,
         max_hp,
@@ -236,6 +312,18 @@ pub fn finish_damage(pending: Option<PendingHit>, chr_data: *mut u8, hp_after: i
 
     let actual_drop = (pending.hp_before - hp_after).max(0);
     if actual_drop == 0 {
+        // The hit dealt no HP damage after the reaction (blocked, deflected or
+        // a zero-damage animation). Nothing was actually mitigated, so nothing
+        // is spent. Logged so "hit but no paper" can be told apart from a miss.
+        if guard.debug {
+            log::info!(
+                "PAPER_NODROP tier={:?} raw={} reduced={} hp={} (no HP lost)",
+                pending.tier,
+                pending.raw_damage,
+                pending.reduced_damage,
+                hp_after
+            );
+        }
         return;
     }
 
@@ -260,13 +348,13 @@ pub fn finish_damage(pending: Option<PendingHit>, chr_data: *mut u8, hp_after: i
 
     let spent = inventory::spend_emblems(pending.cost);
     if guard.debug {
-        let after = guard.read_stock();
+        let after = guard.read_stock().unwrap_or_default();
         log::info!(
-            "PAPER_HIT tier={:?} raw={} maxHp={} total={} cost={} percent={} reduced={} hp={}->{} actualDrop={} expectedDrop={} fallback={} spent={} temp={}->{} normal={}->{}",
+            "PAPER_HIT tier={:?} raw={} maxHp={} spendable={} cost={} percent={} reduced={} hp={}->{} actualDrop={} expectedDrop={} fallback={} spent={} temp={}->{} normal={}->{}",
             pending.tier,
             pending.raw_damage,
             pending.max_hp,
-            pending.total_emblems,
+            pending.spendable_emblems,
             pending.cost,
             pending.percent,
             pending.reduced_damage,
@@ -310,14 +398,14 @@ fn tier_for_damage(raw_damage: i32, max_hp: i32) -> Option<Tier> {
     })
 }
 
-fn plan_for(tier: Tier, total_emblems: u16) -> Option<MitigationPlan> {
+fn plan_for(tier: Tier, spendable_emblems: u16) -> Option<MitigationPlan> {
     match tier {
-        Tier::One if total_emblems >= 1 => Some(MitigationPlan { cost: 1, percent: 60 }),
-        Tier::Two if total_emblems >= 2 => Some(MitigationPlan { cost: 2, percent: 60 }),
-        Tier::Two if total_emblems == 1 => Some(MitigationPlan { cost: 1, percent: 30 }),
-        Tier::Three if total_emblems >= 3 => Some(MitigationPlan { cost: 3, percent: 60 }),
-        Tier::Three if total_emblems == 2 => Some(MitigationPlan { cost: 2, percent: 30 }),
-        Tier::Three if total_emblems == 1 => Some(MitigationPlan { cost: 1, percent: 20 }),
+        Tier::One if spendable_emblems >= 1 => Some(MitigationPlan { cost: 1, percent: 60 }),
+        Tier::Two if spendable_emblems >= 2 => Some(MitigationPlan { cost: 2, percent: 60 }),
+        Tier::Two if spendable_emblems == 1 => Some(MitigationPlan { cost: 1, percent: 30 }),
+        Tier::Three if spendable_emblems >= 3 => Some(MitigationPlan { cost: 3, percent: 60 }),
+        Tier::Three if spendable_emblems == 2 => Some(MitigationPlan { cost: 2, percent: 30 }),
+        Tier::Three if spendable_emblems == 1 => Some(MitigationPlan { cost: 1, percent: 20 }),
         _ => None,
     }
 }
@@ -407,15 +495,17 @@ mod tests {
     }
 
     #[test]
-    fn emblem_stock_total_includes_temporary_dolls() {
-        assert_eq!(EmblemStock { temp: 9, normal: 30 }.total(), 39);
+    fn spendable_stock_ignores_temporary_dolls() {
+        // Temporary dolls never pay for a hit, so they do not raise the tier's
+        // affordable cost. A full temporary stock plus one normal still only
+        // affords the one-doll downgrade of tier 3.
+        assert_eq!(EmblemStock { temp: 9, normal: 30 }.spendable(), 30);
+        assert_eq!(EmblemStock { temp: 9, normal: 1 }.spendable(), 1);
+        assert_eq!(EmblemStock { temp: 9, normal: 0 }.spendable(), 0);
         assert_eq!(
-            EmblemStock {
-                temp: u16::MAX,
-                normal: 1
-            }
-            .total(),
-            u16::MAX
+            plan_for(Tier::Three, EmblemStock { temp: 9, normal: 1 }.spendable())
+                .map(|plan| (plan.cost, plan.percent)),
+            Some((1, 20))
         );
     }
 }

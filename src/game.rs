@@ -220,40 +220,32 @@ pub unsafe fn resolve_pointer_chain<R, const N: usize>(root: usize, offsets: [us
 //
 //----------------------------------------------------------------------------
 
-static PLAYER_CACHE_WORLD: AtomicUsize = AtomicUsize::new(0);
-static PLAYER_CACHE: AtomicUsize = AtomicUsize::new(0);
 static CHR_CACHE_PLAYER: AtomicUsize = AtomicUsize::new(0);
 static CHR_CACHE: AtomicUsize = AtomicUsize::new(0);
 
-/// Clear cached player/module pointers after a menu close/save load. The next
+/// Clear the cached module pointer after a menu close/save load. The next
 /// damage event or flow tick resolves the chain again.
 pub fn invalidate_pointer_cache() {
-    PLAYER_CACHE_WORLD.store(0, Ordering::Release);
-    PLAYER_CACHE.store(0, Ordering::Release);
     CHR_CACHE_PLAYER.store(0, Ordering::Release);
     CHR_CACHE.store(0, Ordering::Release);
 }
 
 /// PlayerIns from `WORLD_DATA -> +0x88`.
+///
+/// Intentionally uncached. Sekiro recreates the player object on respawn/reload
+/// while `WorldData` keeps the same address, so a world-data-keyed player cache
+/// could return a stale PlayerIns. The paper guard compares the damage-info
+/// target against this pointer, so a stale value made every hit fail the target
+/// check and silently skip mitigation until something changed the cache key.
+/// One extra pointer read per call is far cheaper than that failure mode.
 #[inline]
 pub fn player_ins() -> Option<*mut u8> {
     let world_data = unsafe { *(WORLD_DATA as *const *const u8) };
     if world_data.is_null() {
         return None;
     }
-    let cached_world = PLAYER_CACHE_WORLD.load(Ordering::Acquire);
-    let cached_player = PLAYER_CACHE.load(Ordering::Acquire) as *mut u8;
-    if cached_world == world_data as usize && !cached_player.is_null() {
-        return Some(cached_player);
-    }
-
     let player = unsafe { *(world_data.add(0x88) as *const *mut u8) };
-    if player.is_null() {
-        return None;
-    }
-    PLAYER_CACHE_WORLD.store(world_data as usize, Ordering::Release);
-    PLAYER_CACHE.store(player as usize, Ordering::Release);
-    Some(player)
+    if player.is_null() { None } else { Some(player) }
 }
 
 /// SprjChrDataModule from PlayerIns.
