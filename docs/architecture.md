@@ -1,6 +1,6 @@
 # 架构说明（重构后）
 
-本项目按五个用户功能拆分，`core.rs` 只保留每帧输入编排和共享状态。
+本项目按六个用户功能拆分，`core.rs` 只保留每帧输入编排和共享状态。
 
 | 功能 | 模块 | 说明 |
 | --- | --- | --- |
@@ -9,6 +9,7 @@
 | 3. 纸人上限 | `features/emblem_cap.rs` + `inventory.rs` | 从共享背包快照读取 5 个上限技能，只在新快照上写 `PlayerData+0x146` |
 | 4. 纸人替伤 | `features/paper_guard.rs` + `inventory.rs` | 只读缓存纸人库存，从缓存行扣纸人，零纸人不再触发全量扫描 |
 | 5. 心流 | `features/flow.rs` | 完美弹反事件队列、层数/超时状态、架势返还 |
+| 6. 忍杀造纸 | `features/deathblow_paper.rs` + `inventory.rs` | 伤害钩子里识别忍杀（类型 5 / 伤害阈值），tick 里按上限加纸人 |
 
 ## 共享底层
 

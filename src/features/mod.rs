@@ -5,6 +5,7 @@
 //! these modules.
 
 pub mod combat_art;
+pub mod deathblow_paper;
 pub mod emblem_cap;
 pub mod flow;
 pub mod paper_guard;

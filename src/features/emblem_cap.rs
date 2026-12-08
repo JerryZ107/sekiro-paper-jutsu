@@ -29,7 +29,7 @@ const PER_SKILL: u32 = 2;
 const SKILL_COUNT: usize = 5;
 
 /// PlayerData field used by the game for the live emblem cap.
-const CAP_OFFSET: usize = 0x146;
+const CAP_OFFSET: usize = game::PLAYER_EMBLEM_CAP_OFFSET;
 
 pub struct Emblem {
     enabled: bool,

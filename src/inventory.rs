@@ -327,6 +327,89 @@ fn spend_from_rows(base: *mut u8, snapshot: &mut InventorySnapshot, cost: u16) -
     spent
 }
 
+/// Add paper dolls and update the cached snapshot. This mirrors the game's own
+/// item award: the live cap is respected, so a full bar gains nothing. The
+/// amount is computed from the rows as they are right now, not from the cached
+/// total, so a pickup between scans cannot push the count past the cap.
+/// Called from the input thread (deathblow paper), never from the damage hook.
+pub fn add_emblems(gain: u16) -> u16 {
+    if gain == 0 {
+        return 0;
+    }
+    let _ = refresh(false, None);
+    let Ok(mut cache) = CACHE.lock() else {
+        return 0;
+    };
+    let Some(cached) = cache.as_mut() else {
+        return 0;
+    };
+    let mut snapshot = cached.snapshot;
+    if !snapshot.valid || snapshot.base == 0 {
+        return 0;
+    }
+
+    let Some(player) = game::player_data() else {
+        return 0;
+    };
+    let cap = unsafe { memory::read_u16(player as *const u8, game::PLAYER_EMBLEM_CAP_OFFSET) };
+    if !(5..=999).contains(&cap) {
+        return 0;
+    }
+
+    let base = snapshot.base as *mut u8;
+    let total = live_normal_total(base as *const u8, &snapshot);
+    let add = roomed_gain(total, cap, gain);
+    if add == 0 {
+        return 0;
+    }
+
+    let got = add_normal_row(base, &snapshot, add);
+    if got == 0 {
+        return 0;
+    }
+    snapshot.normal = total.saturating_add(got);
+    PAPER_NORMAL.store(snapshot.normal as u32, Ordering::Release);
+    cached.snapshot = snapshot;
+    got
+}
+
+/// Sum the normal-paper rows as they are in memory right now.
+fn live_normal_total(base: *const u8, snapshot: &InventorySnapshot) -> u16 {
+    let mut total = 0u16;
+    for &off in &snapshot.normal_offsets[..snapshot.normal_count as usize] {
+        let item_id = unsafe { memory::read_u32(base, off + 4) } & 0x00ff_ffff;
+        if item_id != NORMAL_EMBLEM_GOODS_ID {
+            continue;
+        }
+        total = total.saturating_add(unsafe { memory::read_u16(base, off + 8) });
+    }
+    total
+}
+
+/// How many of `gain` fit under `cap` given the current normal total.
+fn roomed_gain(total: u16, cap: u16, gain: u16) -> u16 {
+    gain.min(cap.saturating_sub(total))
+}
+
+/// Add to the first cached normal-paper row after re-reading its item id, so a
+/// stale layout cannot add paper dolls to an unrelated item.
+fn add_normal_row(base: *mut u8, snapshot: &InventorySnapshot, gain: u16) -> u16 {
+    for &off in &snapshot.normal_offsets[..snapshot.normal_count as usize] {
+        let item_id = unsafe { memory::read_u32(base as *const u8, off + 4) } & 0x00ff_ffff;
+        if item_id != NORMAL_EMBLEM_GOODS_ID {
+            continue;
+        }
+        let quantity = unsafe { memory::read_u16(base as *const u8, off + 8) };
+        let add = gain.min(u16::MAX - quantity);
+        if add == 0 {
+            return 0;
+        }
+        unsafe { memory::write_u16(base, off + 8, quantity + add) };
+        return add;
+    }
+    0
+}
+
 /// Spend from the global cached snapshot without scanning.
 pub fn spend_emblems(cost: u16) -> u16 {
     if cost == 0 {
@@ -401,5 +484,62 @@ mod tests {
         assert_eq!(snapshot.temp, 0);
         assert_eq!(snapshot.normal, 4);
         assert_eq!(snapshot.total(), 4);
+    }
+
+    #[test]
+    fn roomed_gain_stops_at_the_cap() {
+        assert_eq!(roomed_gain(28, 30, 1), 1);
+        assert_eq!(roomed_gain(29, 30, 1), 1);
+        assert_eq!(roomed_gain(30, 30, 1), 0);
+        assert_eq!(roomed_gain(31, 30, 1), 0);
+        assert_eq!(roomed_gain(28, 30, 5), 2);
+        assert_eq!(roomed_gain(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn live_total_reads_the_rows_not_the_cached_value() {
+        let mut inventory = vec![0u8; SCAN_LEN];
+        let base = inventory.as_mut_ptr() as usize;
+        let off = 2 * ENTRY_SIZE;
+        inventory[off + 4..off + 8].copy_from_slice(&NORMAL_EMBLEM_GOODS_ID.to_le_bytes());
+        inventory[off + 8..off + 10].copy_from_slice(&10u16.to_le_bytes());
+
+        let snapshot = scan_at(base, &inventory);
+        inventory[off + 8..off + 10].copy_from_slice(&12u16.to_le_bytes());
+        assert_eq!(live_normal_total(base as *const u8, &snapshot), 12);
+    }
+
+    #[test]
+    fn adding_writes_the_normal_row() {
+        let mut inventory = vec![0u8; SCAN_LEN];
+        let base = inventory.as_mut_ptr() as usize;
+        let write_row = |inventory: &mut [u8], index: usize, item_id: u32, quantity: u16| {
+            let off = index * ENTRY_SIZE;
+            inventory[off + 4..off + 8].copy_from_slice(&item_id.to_le_bytes());
+            inventory[off + 8..off + 10].copy_from_slice(&quantity.to_le_bytes());
+        };
+        write_row(&mut inventory, 2, NORMAL_EMBLEM_GOODS_ID, 12);
+
+        let snapshot = scan_at(base, &inventory);
+        assert_eq!(add_normal_row(base as *mut u8, &snapshot, 2), 2);
+
+        let off_normal = 2 * ENTRY_SIZE;
+        assert_eq!(
+            u16::from_le_bytes(inventory[off_normal + 8..off_normal + 10].try_into().unwrap()),
+            14
+        );
+    }
+
+    #[test]
+    fn adding_refuses_a_stale_row_layout() {
+        let mut inventory = vec![0u8; SCAN_LEN];
+        let base = inventory.as_mut_ptr() as usize;
+        let off = 3 * ENTRY_SIZE;
+        inventory[off + 4..off + 8].copy_from_slice(&NORMAL_EMBLEM_GOODS_ID.to_le_bytes());
+
+        let snapshot = scan_at(base, &inventory);
+        // Corrupt the row after the scan: the id no longer matches.
+        inventory[off + 4..off + 8].copy_from_slice(&TEMP_EMBLEM_GOODS_ID.to_le_bytes());
+        assert_eq!(add_normal_row(base as *mut u8, &snapshot, 1), 0);
     }
 }

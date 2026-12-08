@@ -18,6 +18,9 @@ pub const SET_SLOT: usize = 0x140D592F0;
 pub const SET_EQUIPED_PROTHSETIC: usize = 0x140A26150;
 pub const PLAYER_DAMAGE_REACTION: usize = 0x140B6E6A0;
 
+/// PlayerData field holding the live paper-doll (spirit emblem) cap.
+pub const PLAYER_EMBLEM_CAP_OFFSET: usize = 0x146;
+
 /// First 16 bytes of the supported Sekiro 1.6.0.0 function prologues. These are
 /// used as a readiness/safety signature before MinHook is allowed to patch the
 /// pages; a page can be executable while the loader is still unpacking code.

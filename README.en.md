@@ -78,6 +78,18 @@ When emblems are insufficient, the following fallback rules apply:
 
 > **About 110%:** the deflect costs no posture, and 10% of the posture cost it would otherwise consume is restored.
 
+### 1.6 Passive: Deathblow Paper
+
+A successful deathblow grants **1** paper doll. Detection uses the game's deathblow damage (damage type 5, roughly 24,000 HP damage). On first run the DLL learns the damage-type byte from deathblow samples; until then it falls back to damage size, so the first deathblow already works.
+
+No paper dolls are gained once the normal cap is reached (vanilla behaviour); below the cap each deathblow grants 1.
+
+```ini
+deathblow paper: on
+deathblow paper amount: 1
+deathblow paper threshold: 10000
+```
+
 > **Note:** the MOD may take a while to load for the first time. Please be patient.
 
 ## 2. Download and Installation

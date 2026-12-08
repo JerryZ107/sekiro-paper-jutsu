@@ -171,6 +171,8 @@ unsafe extern "system" fn damage_reaction_detour(
         (module, hp_before, posture_before)
     };
 
+    // Read the raw (pre-mitigation) damage info for deathblow-paper detection.
+    crate::features::deathblow_paper::observe_damage(damage_info);
     let paper_pending = crate::features::paper_guard::prepare_damage(damage_info, hp_before);
 
     let result = unsafe { original(owner, arg1, damage_info, arg3, arg4) };
@@ -394,7 +396,6 @@ impl Flow {
             );
         }
     }
-
 }
 
 fn split_kv(line: &str) -> Option<(&str, &str)> {

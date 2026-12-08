@@ -13,6 +13,7 @@ use crate::{
             PRAYING_STRIKES_EXORCISM, SENPO_LEAPING_KICKS, SHADOWFALL, SHADOWRUSH, SLOT_SWAP_SETTLE_DURATION,
             art_fallback, combat_art_slot_matches, combo_action_mask, set_combat_art,
         },
+        deathblow_paper,
         emblem_cap::Emblem,
         flow::Flow,
         paper_guard,
@@ -95,6 +96,7 @@ impl Mod {
         let emblem = Emblem::from_text(&cfg_text);
         let flow = Flow::from_text(&cfg_text);
         paper_guard::init_from_text(&cfg_text);
+        deathblow_paper::init_from_text(&cfg_text);
         let combat_art = CombatArtState::new(config.pair_window(), config.stage_window(), config.tail_window());
         install_physical_w_tracker();
         let mut modification = Mod {
@@ -287,6 +289,7 @@ impl Mod {
 
         self.emblem.tick();
         self.flow.tick();
+        deathblow_paper::tick();
 
         /***** pre-turn experiment: 3-frame W pulse *****/
         let injected_w_active = self.step_pretend_w();
