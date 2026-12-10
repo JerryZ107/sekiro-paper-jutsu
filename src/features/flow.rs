@@ -15,6 +15,8 @@ use crate::{frame::Frames, game, hook_util};
 const CURRENT_HP_OFFSET: usize = 0x130;
 const CURRENT_STAMINA_OFFSET: usize = 0x148;
 const MAX_STAMINA_OFFSET: usize = 0x14c;
+/// PlayerData + 0x1c: the player's maximum HP (same field the paper guard uses).
+const PLAYER_MAX_HP_OFFSET: usize = 0x1c;
 
 // SprjEventDamageInfo gameplay flags (verified in-game).
 const GUARD_REACTION_OFFSET: usize = 0x164;
@@ -200,6 +202,16 @@ unsafe extern "system" fn damage_reaction_detour(
 
     let hp_drop = (hp_before - hp_after).max(0);
     let posture_drop = (posture_before - posture_after).max(0);
+
+    // Diagnostic: the hit went through the damage reaction and HP was lost, but
+    // the paper guard did not take it (raw damage was 0, the target check
+    // failed, the stock was unknown, ...). Without this line those hits look
+    // exactly like "the hook never ran", which is a different problem.
+    if hp_drop > 0 && paper_pending.is_none() && crate::features::paper_guard::debug_enabled() {
+        log::info!(
+            "PAPER_MISS_UNHANDLED hp={hp_before}->{hp_after} drop={hp_drop} info={damage_info:p}"
+        );
+    }
 
     if hp_drop > 0 || posture_drop > 0 || guard_reaction {
         push_damage_event(DamageEvent {
@@ -414,7 +426,22 @@ impl Flow {
             self.dbg_last_hp = None;
             return;
         };
+        let max_hp = game::player_data()
+            .map(|player| unsafe { read_i32(player as *const u8, PLAYER_MAX_HP_OFFSET) })
+            .unwrap_or(0);
+        if max_hp <= 0 {
+            self.dbg_last_hp = None;
+            return;
+        }
         let hp = unsafe { read_i32(chr_data, CURRENT_HP_OFFSET) };
+        if hp < 0 || hp > max_hp {
+            // The ChrDataModule resolved to a stale or unrelated object (common
+            // while the game tears the player down on death or loads a save).
+            // Skip this frame instead of reporting phantom "unhooked damage"
+            // for a bogus value.
+            self.dbg_last_hp = None;
+            return;
+        }
         let Some(prev) = self.dbg_last_hp else {
             self.dbg_last_hp = Some(hp);
             return;

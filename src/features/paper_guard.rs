@@ -241,6 +241,19 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
         return None;
     }
 
+    // A live player's HP can never exceed its maximum. Larger values (the
+    // 10-digit / negative numbers seen while the game tears the player down on
+    // death or loads a save) mean the ChrDataModule resolved to a stale or
+    // unrelated object. Scaling this hit with such a value would corrupt the
+    // damage field, and the HP restore in `finish_damage` would then write it
+    // back as the player's HP.
+    if hp_before > max_hp {
+        if guard.debug {
+            log::info!("PAPER_SKIP hp_before={hp_before} maxHp={max_hp} (bogus player HP)");
+        }
+        return None;
+    }
+
     let Some(tier) = tier_for_damage(raw_damage, max_hp) else {
         if guard.debug {
             log::info!("PAPER_SKIP_LOW raw={raw_damage} maxHp={max_hp} threshold=10%");
@@ -335,7 +348,10 @@ pub fn finish_damage(pending: Option<PendingHit>, chr_data: *mut u8, hp_after: i
     // lethal only because the unscaled damage was applied.
     if actual_drop > expected_drop {
         let target_hp = pending.hp_before.saturating_sub(expected_drop);
-        if target_hp > hp_after && target_hp > 0 && !chr_data.is_null() {
+        // Never write a value above the player's maximum: a bogus "before" HP
+        // would otherwise be restored as the new HP, leaving the player with a
+        // huge health pool.
+        if target_hp > hp_after && target_hp > 0 && target_hp <= pending.max_hp && !chr_data.is_null() {
             unsafe {
                 memory::write_i32(chr_data, CHR_CURRENT_HP_OFFSET, target_hp);
                 if let Some(player_data) = game::player_data() {
@@ -343,6 +359,11 @@ pub fn finish_damage(pending: Option<PendingHit>, chr_data: *mut u8, hp_after: i
                 }
             }
             fallback_used = true;
+        } else if guard.debug {
+            log::info!(
+                "PAPER_FALLBACK_REJECT target_hp={target_hp} hp_after={hp_after} maxHp={} actualDrop={actual_drop} expectedDrop={expected_drop}",
+                pending.max_hp
+            );
         }
     }
 

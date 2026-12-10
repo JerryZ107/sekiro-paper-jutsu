@@ -2,7 +2,6 @@ use std::{
     ffi::c_void,
     fmt,
     num::NonZero,
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
 //----------------------------------------------------------------------------
@@ -216,19 +215,9 @@ pub unsafe fn resolve_pointer_chain<R, const N: usize>(root: usize, offsets: [us
 
 //----------------------------------------------------------------------------
 //
-//  Cached player / ChrData pointer chains
+//  Uncached player / ChrData pointer chains
 //
 //----------------------------------------------------------------------------
-
-static CHR_CACHE_PLAYER: AtomicUsize = AtomicUsize::new(0);
-static CHR_CACHE: AtomicUsize = AtomicUsize::new(0);
-
-/// Clear the cached module pointer after a menu close/save load. The next
-/// damage event or flow tick resolves the chain again.
-pub fn invalidate_pointer_cache() {
-    CHR_CACHE_PLAYER.store(0, Ordering::Release);
-    CHR_CACHE.store(0, Ordering::Release);
-}
 
 /// PlayerIns from `WORLD_DATA -> +0x88`.
 ///
@@ -249,28 +238,26 @@ pub fn player_ins() -> Option<*mut u8> {
 }
 
 /// SprjChrDataModule from PlayerIns.
+///
+/// Also intentionally uncached. After a death → idol / save load the game may
+/// rebuild the player at the same address while its ChrDataModule moves, so a
+/// player-keyed module cache kept resolving to the previous world's module.
+/// Every hit then read HP from the old object: the guard either saw a bogus HP
+/// and skipped every hit, or measured no HP loss and skipped payment — both
+/// look like "paper mitigation stopped working until the next world reload".
+/// Three pointer dereferences per call (player → registry → module) are cheap
+/// enough to pay on every hit instead.
 #[inline]
 pub fn chr_data_module(player: *mut u8) -> Option<*mut u8> {
     if player.is_null() {
         return None;
     }
-    let cached_player = CHR_CACHE_PLAYER.load(Ordering::Acquire);
-    let cached_module = CHR_CACHE.load(Ordering::Acquire) as *mut u8;
-    if cached_player == player as usize && !cached_module.is_null() {
-        return Some(cached_module);
-    }
-
     let registry = unsafe { *(player.add(PLAYER_MODULE_REGISTRY_OFFSET) as *const *mut u8) };
     if registry.is_null() {
         return None;
     }
     let module = unsafe { *(registry.add(CHR_DATA_MODULE_OFFSET) as *const *mut u8) };
-    if module.is_null() {
-        return None;
-    }
-    CHR_CACHE_PLAYER.store(player as usize, Ordering::Release);
-    CHR_CACHE.store(module as usize, Ordering::Release);
-    Some(module)
+    if module.is_null() { None } else { Some(module) }
 }
 
 #[inline]

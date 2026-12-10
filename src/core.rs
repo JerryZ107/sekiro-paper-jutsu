@@ -143,9 +143,6 @@ impl Mod {
         // close is the point where learned arts / newly acquired tools can
         // change; until then the previous snapshot is still valid.
         let menu_generation = menu_probe::menu_close_generation();
-        if self.availability_menu_generation != menu_generation {
-            game::invalidate_pointer_cache();
-        }
         if !force && self.availability_signature.is_some() && self.availability_menu_generation == menu_generation {
             return;
         }
