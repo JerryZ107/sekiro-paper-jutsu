@@ -22,3 +22,12 @@
 /_tutorial_analysis/
 __pycache__/
 *.pyc
+
+# Tool build outputs
+/tools/**/bin/
+/tools/**/obj/
+
+# Facing-realign reverse-engineering work (静态分析脚本、扫描结果、内存镜像派生物)
+# 说明：/target 已经整体忽略，这里显式列出是为了让「哪些是本地产物、不进仓库」一眼可见。
+/target/facing_re/
+/target/facing_re_data/
