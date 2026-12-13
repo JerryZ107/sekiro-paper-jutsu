@@ -101,6 +101,9 @@ struct PaperGuard {
     debug: bool,
     /// Last damage-info pointer whose page range was already validated.
     last_damage_info: AtomicUsize,
+    /// Packed `temp << 16 | normal` of the last stock seen on the damage path.
+    /// Debug tracing for "the idol rest / paper pickup changed the stock".
+    last_stock: AtomicUsize,
 }
 
 impl PaperGuard {
@@ -109,6 +112,7 @@ impl PaperGuard {
             enabled: AtomicBool::new(true),
             debug: false,
             last_damage_info: AtomicUsize::new(0),
+            last_stock: AtomicUsize::new(usize::MAX),
         };
         {
             for line in text.lines() {
@@ -135,20 +139,38 @@ impl PaperGuard {
     }
 
     fn read_stock(&self) -> Option<EmblemStock> {
-        // Read the rows, not the cached totals: a save load / respawn / area
-        // change can rebuild the inventory at the same address, which made a
-        // cached count (usually 0 right after loading) decide "no paper".
-        if let Some((temp, normal)) = inventory::live_stock() {
-            return Some(EmblemStock { temp, normal });
+        // Full rescan on every hit: no cached row offsets, no cached counts.
+        // After an idol rest / world reload the inventory can be rebuilt at the
+        // same address with a different row layout, so a cached layout would
+        // read the wrong row and answer "0 paper dolls" while the game shows a
+        // full stock.
+        let snapshot = inventory::read_paper_stock()?;
+        if self.debug {
+            let packed = ((snapshot.temp as usize) << 16) | snapshot.normal as usize;
+            if self.last_stock.swap(packed, Ordering::AcqRel) != packed {
+                log::info!(
+                    "PAPER_STOCK temp={} normal={} base={:#x}",
+                    snapshot.temp,
+                    snapshot.normal,
+                    snapshot.base
+                );
+                let base = snapshot.base as *const u8;
+                for &off in &snapshot.normal_offsets[..snapshot.normal_count as usize] {
+                    let item_id = unsafe { memory::read_u32(base, off + 4) } & 0x00ff_ffff;
+                    let quantity = unsafe { memory::read_u16(base, off + 8) };
+                    log::info!("PAPER_ROW normal off={off:#x} id={item_id} qty={quantity}");
+                }
+                for &off in &snapshot.temp_offsets[..snapshot.temp_count as usize] {
+                    let item_id = unsafe { memory::read_u32(base, off + 4) } & 0x00ff_ffff;
+                    let quantity = unsafe { memory::read_u16(base, off + 8) };
+                    log::info!("PAPER_ROW temp off={off:#x} id={item_id} qty={quantity}");
+                }
+            }
         }
-        // The cached row layout no longer matches the inventory. Rescan once
-        // and retry before giving up on this hit.
-        if inventory::rescan_for_damage()
-            && let Some((temp, normal)) = inventory::live_stock()
-        {
-            return Some(EmblemStock { temp, normal });
-        }
-        None
+        Some(EmblemStock {
+            temp: snapshot.temp,
+            normal: snapshot.normal,
+        })
     }
 }
 

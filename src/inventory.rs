@@ -220,59 +220,20 @@ pub fn emblem_image() -> Option<(u64, [bool; 5])> {
     Some((CACHED_SCAN_ID.load(Ordering::Acquire), cap_skills))
 }
 
-/// Paper stock read straight from the live inventory rows.
+/// Paper stock read by scanning the inventory right now.
 ///
-/// The cached totals are deliberately NOT used here: after a save load,
-/// respawn or area change the game may rebuild the inventory at the same
-/// address, so a cached "0" (or an old count) would be wrong while the base
-/// check still passes. Reading the rows costs a handful of unlocked u16 loads
-/// and is always current — pickups and prosthetic use included.
+/// Deliberately uncached in every dimension: after an idol rest / world reload
+/// the game may rebuild the inventory at the same address with a different row
+/// layout, and a cached row-offset table would then read the wrong (or a stale)
+/// row and report "0 paper dolls". One 8 KiB `ReadProcessMemory` plus a
+/// 512-entry pass costs microseconds, so the damage path pays for a fresh scan
+/// on every hit instead of trusting a layout cache.
 ///
-/// `None` means the cached row layout no longer matches the inventory (rows
-/// moved, overflow, or the base changed). The caller should rescan, or treat
-/// the stock as unknown — never as zero.
-pub fn live_stock() -> Option<(u16, u16)> {
-    if !CACHE_READY.load(Ordering::Acquire) {
-        return None;
-    }
+/// `None` means the inventory could not be read (loading screen, no player).
+/// Zero is a valid answer.
+pub fn read_paper_stock() -> Option<InventorySnapshot> {
     let base = game::inventory_base()?;
-    if CACHED_BASE.load(Ordering::Acquire) != base {
-        return None;
-    }
-    let snapshot = {
-        let cache = CACHE.lock().ok()?;
-        let cached = cache.as_ref()?;
-        cached.snapshot
-    };
-    if !snapshot.valid || snapshot.base != base {
-        return None;
-    }
-
-    let base = base as *const u8;
-    let mut temp = 0u16;
-    let mut normal = 0u16;
-    for &off in &snapshot.temp_offsets[..snapshot.temp_count as usize] {
-        let item_id = unsafe { memory::read_u32(base, off + 4) } & 0x00ff_ffff;
-        if item_id != TEMP_EMBLEM_GOODS_ID {
-            return None;
-        }
-        temp = temp.saturating_add(unsafe { memory::read_u16(base, off + 8) });
-    }
-    for &off in &snapshot.normal_offsets[..snapshot.normal_count as usize] {
-        let item_id = unsafe { memory::read_u32(base, off + 4) } & 0x00ff_ffff;
-        if item_id != NORMAL_EMBLEM_GOODS_ID {
-            return None;
-        }
-        normal = normal.saturating_add(unsafe { memory::read_u16(base, off + 8) });
-    }
-    Some((temp, normal))
-}
-
-
-/// Force a rescan from the damage path. Used when the cached row layout no
-/// longer matches the live inventory (rebuilt inventory after a load).
-pub fn rescan_for_damage() -> bool {
-    refresh(true).is_some()
+    scan(base)
 }
 
 /// Spend normal paper dolls (goods id 1000) from a snapshot's cached row
@@ -401,12 +362,15 @@ fn add_normal_row(base: *mut u8, snapshot: &InventorySnapshot, gain: u16) -> u16
     0
 }
 
-/// Spend normal paper dolls from the global cached snapshot without scanning.
+/// Spend normal paper dolls from a fresh scan of the inventory.
 /// Temporary paper dolls are never spent.
 pub fn spend_emblems(cost: u16) -> u16 {
     if cost == 0 {
         return 0;
     }
+    // Rescan so the write lands in the current inventory layout, even if the
+    // game rebuilt the inventory since the hit was prepared.
+    let _ = refresh(true);
     let Ok(mut cache) = CACHE.lock() else {
         return 0;
     };
