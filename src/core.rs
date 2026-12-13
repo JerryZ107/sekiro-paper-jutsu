@@ -33,12 +33,9 @@ use crate::{
 // MOD behavior
 /// Hold the experimental synthetic W for 3 game ticks.
 const PRETURN_W_FRAMES: u16 = 3;
-/// Ticks the direct yaw write stays armed after an attack / prosthetic input.
-/// Refreshed every tick while the button is held, so a whole combo, a combat-art
-/// cast or a prosthetic release keeps the character aimed at the camera.
-const ATTACK_HOLD_TICKS: u8 = 20;
-/// Guard realign is re-armed every tick, so two ticks are enough to keep it on.
-const GUARD_HOLD_TICKS: u8 = 2;
+/// Ticks the direct yaw write stays armed while the player gives no direction
+/// input. Re-armed every tick, so two ticks keep it on continuously.
+const IDLE_HOLD_TICKS: u8 = 2;
 /// Block frames to inject when starting a combo-fired combat art.
 /// Extra settle frames after swapping combat-art slot before mod injects B+A.
 /// After tool lock expires, wait ~1.4s before returning to bare-`t` default.
@@ -357,10 +354,6 @@ impl Mod {
         let using_tool = self.action_frame.use_prosthetic();
         let jumping = self.action_frame.held(ArtToken::Jump);
         let dodging = self.action_frame.dodging();
-        // The sprint key alone (no direction) still counts as a committed action:
-        // sprinting on the spot should face the camera, sprinting with a
-        // direction must not be overridden.
-        let sprinting = self.action_frame.held(ArtToken::Sprint);
         let attacked_just_now = self.action_frame.pressed(ArtToken::Attack);
         let blocked_just_now = self.action_frame.pressed(ArtToken::Block);
         let used_tool_just_now = self.action_frame.use_prosthetic_pressed();
@@ -724,25 +717,20 @@ impl Mod {
         let stick_active = stick.is_some_and(|(x, y)| x.abs() > 0.15 || y.abs() > 0.15);
         let moving = w_down || a_down || s_down || d_down || stick_active;
         // One rule: any direction input cancels the realign, everything else
-        // just decides which action keeps it armed. Forcing the yaw while the
-        // character can travel redirects the travel itself (the movement
-        // direction is derived from the facing), which is what turned A/S/D into
-        // "walk forward" when the write was unconditional.
-        let committed = attacking || using_tool || blocking || sprinting;
+        // keeps the character facing the camera's forward direction. Forcing the
+        // yaw while the character can travel redirects the travel itself (the
+        // movement direction is derived from the facing), which is what turned
+        // A/S/D into "walk forward" when the write was unconditional.
         if self.preturn_enabled && crate::features::facing_probe::can_realign() {
-            if moving || !committed {
+            if moving {
                 // A direction key always wins, including mid-cast: while a
                 // charged prosthetic or a combat art is releasing, the player
                 // steering must not be overridden by the realign.
                 crate::features::facing_probe::cancel_hold();
-            } else if attacking || using_tool {
-                // Refreshed every tick while the button is held, so a combo or a
-                // combat-art cast stays aligned for its whole length.
-                crate::features::facing_probe::hold_for(ATTACK_HOLD_TICKS);
             } else {
-                // Blocking or sprinting on the spot: re-armed every tick while
-                // the button is held.
-                crate::features::facing_probe::hold_for(GUARD_HOLD_TICKS);
+                // Idle, guarding, attacking, casting, sprinting on the spot: all
+                // keep the character aimed at the camera.
+                crate::features::facing_probe::hold_for(IDLE_HOLD_TICKS);
             }
         } else if let Some(reason) = preturn_reason {
             // Camera pointer not captured yet (first seconds, or an unsupported
