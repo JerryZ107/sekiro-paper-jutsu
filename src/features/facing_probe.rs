@@ -14,6 +14,11 @@
 //! Enable it by dropping `facing_probe.enable` next to the DLL. The probe then
 //! logs one `FACING` line every [`LOG_EVERY_TICKS`] ticks, which is enough to
 //! walk around, turn the camera and read off the sign/offset of the yaw pair.
+//!
+//! `facing_hold.enable` additionally forces the camera-forward facing **every**
+//! tick and logs how much the game changed the field behind our back. That is
+//! how "who owns `rot[1]` in state X" is measured (attack, guard, combat art,
+//! prosthetic): a `-ENGINE` delta means the animation re-wrote it after us.
 
 use std::{
     ffi::c_void,
@@ -36,25 +41,20 @@ static CAMERA_HOOK_ORIG: OnceLock<CameraUpdateFn> = OnceLock::new();
 static CAMERA: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+static HOLD_ENABLED: AtomicBool = AtomicBool::new(false);
 static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
+static LAST_WRITTEN: AtomicU32 = AtomicU32::new(0);
+static HOLD_TICKS: AtomicU32 = AtomicU32::new(0);
 
 /// 15 ticks ≈ 4 lines/second at 60 fps: fast enough to see the yaw move while
 /// the player turns, slow enough that the log stays readable.
 const LOG_EVERY_TICKS: u32 = 15;
 
-/// How many game ticks the forced facing is written.
-///
-/// A live log shows the engine does not overwrite the value between ticks, so a
-/// single write usually holds; the extra frames only matter while the player is
-/// moving or turning the camera, where the target keeps changing and the engine
-/// has its own turn state to fight.
-const REALIGN_FRAMES: u8 = 4;
-
 /// Install the camera hook. `logging` only controls the calibration log; the
 /// hook itself is what makes the facing realign possible, so it is always
 /// installed (the prologue check still guards against unsupported builds).
-pub fn install(logging: bool) -> Result<()> {
+pub fn install(logging: bool, hold: bool) -> Result<()> {
     let target = game::CAMERA_UPDATE;
     if !crate::hook_target_ready(target, &game::CAMERA_UPDATE_PREFIX) {
         return Err(anyhow!(
@@ -75,7 +75,10 @@ pub fn install(logging: bool) -> Result<()> {
 
     ENABLED.store(true, Ordering::Release);
     LOG_ENABLED.store(logging, Ordering::Release);
-    log::warn!("facing: camera update hook installed (target={target:#x}, logging={logging})");
+    HOLD_ENABLED.store(hold, Ordering::Release);
+    log::warn!(
+        "facing: camera update hook installed (target={target:#x}, logging={logging}, hold={hold})"
+    );
     Ok(())
 }
 
@@ -85,9 +88,20 @@ pub fn can_realign() -> bool {
     ENABLED.load(Ordering::Acquire) && CAMERA.load(Ordering::Acquire) != 0
 }
 
-pub fn request_realign(reason: &str) {
-    REALIGN_HOLD.store(REALIGN_FRAMES, Ordering::Release);
-    log::debug!("FACING_REALIGN requested reason={reason} frames={REALIGN_FRAMES}");
+/// Keep the forced facing alive for at least `ticks` more ticks, and write it
+/// right away so the action's first frame is already aligned.
+pub fn hold_for(ticks: u8) {
+    let current = REALIGN_HOLD.load(Ordering::Acquire);
+    if current < ticks {
+        REALIGN_HOLD.store(ticks, Ordering::Release);
+    }
+    write_facing("hold");
+}
+
+/// Stop forcing the facing (used as soon as the player starts walking: forcing
+/// the yaw during free movement redirects the movement itself).
+pub fn cancel_hold() {
+    REALIGN_HOLD.store(0, Ordering::Release);
 }
 
 unsafe extern "system" fn camera_detour(camera: usize, arg1: f32, arg2: usize, arg3: usize) -> usize {
@@ -109,6 +123,8 @@ pub fn tick() {
     }
     if REALIGN_HOLD.load(Ordering::Acquire) > 0 {
         realign_step();
+    } else if HOLD_ENABLED.load(Ordering::Acquire) {
+        hold_step();
     }
     if !LOG_ENABLED.load(Ordering::Acquire) {
         return;
@@ -157,7 +173,14 @@ pub fn tick() {
 /// (walking backwards it is `cam_yaw`), and the other three floats carry the
 /// animation/lean value, so only `rot[1]` is touched.
 fn realign_step() {
-    let remaining = REALIGN_HOLD.fetch_sub(1, Ordering::AcqRel) - 1;
+    write_facing("tick");
+    let current = REALIGN_HOLD.load(Ordering::Acquire);
+    if current > 0 {
+        REALIGN_HOLD.store(current - 1, Ordering::Release);
+    }
+}
+
+fn write_facing(reason: &str) {
     let camera = CAMERA.load(Ordering::Acquire);
     let Some(player) = game::player_ins() else {
         return;
@@ -176,11 +199,50 @@ fn realign_step() {
     let previous = unsafe { read_f32(yaw_slot) };
     unsafe { (yaw_slot as *mut f32).write_unaligned(target) };
     log::debug!(
-        "FACING_REALIGN write {:.2}deg (was {:.2}deg) cam_yaw={:.2}deg left={remaining}",
+        "FACING_REALIGN write {:.2}deg (was {:.2}deg) cam_yaw={:.2}deg reason={reason}",
         target.to_degrees(),
         previous.to_degrees(),
         camera_yaw.to_degrees(),
     );
+}
+
+/// Hold mode: force the camera-forward facing on every tick and report how much
+/// the game rewrote the field between our two writes.
+///
+/// `engine` is `was - previous_target`: 0 means nobody else touched the value,
+/// non-zero means the animation/turn system owns the field in the current state
+/// and our write is only a suggestion. The log line is what decides whether a
+/// state can be held at all.
+fn hold_step() {
+    let camera = CAMERA.load(Ordering::Acquire);
+    let Some(player) = game::player_ins() else {
+        return;
+    };
+    let Some(physics) = game::player_physics(player) else {
+        return;
+    };
+    if camera == 0 {
+        return;
+    }
+
+    let camera_yaw = unsafe { read_f32(camera + game::CAMERA_YAW_OFFSET) };
+    let target = wrap_pi(camera_yaw + std::f32::consts::PI);
+    let yaw_slot = physics as usize + game::PHYSICS_ROTATION_OFFSET + 4;
+    let was = unsafe { read_f32(yaw_slot) };
+    let previous_target = f32::from_bits(LAST_WRITTEN.load(Ordering::Acquire));
+    let engine = wrap_pi(was - previous_target).to_degrees();
+    unsafe { (yaw_slot as *mut f32).write_unaligned(target) };
+    LAST_WRITTEN.store(target.to_bits(), Ordering::Release);
+
+    let count = HOLD_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if count % LOG_EVERY_TICKS == 0 && count > 1 {
+        log::debug!(
+            "FACING_HOLD was={:.2}deg target={:.2}deg engine={engine:+.2}deg cam={:.2}deg",
+            was.to_degrees(),
+            target.to_degrees(),
+            camera_yaw.to_degrees(),
+        );
+    }
 }
 
 /// Wrap an angle difference into `(-PI, PI]`.
