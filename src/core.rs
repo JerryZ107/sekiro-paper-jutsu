@@ -357,6 +357,10 @@ impl Mod {
         let using_tool = self.action_frame.use_prosthetic();
         let jumping = self.action_frame.held(ArtToken::Jump);
         let dodging = self.action_frame.dodging();
+        // The sprint key alone (no direction) still counts as a committed action:
+        // sprinting on the spot should face the camera, sprinting with a
+        // direction must not be overridden.
+        let sprinting = self.action_frame.held(ArtToken::Sprint);
         let attacked_just_now = self.action_frame.pressed(ArtToken::Attack);
         let blocked_just_now = self.action_frame.pressed(ArtToken::Block);
         let used_tool_just_now = self.action_frame.use_prosthetic_pressed();
@@ -724,7 +728,7 @@ impl Mod {
         // character can travel redirects the travel itself (the movement
         // direction is derived from the facing), which is what turned A/S/D into
         // "walk forward" when the write was unconditional.
-        let committed = attacking || using_tool || blocking;
+        let committed = attacking || using_tool || blocking || sprinting;
         if self.preturn_enabled && crate::features::facing_probe::can_realign() {
             if moving || !committed {
                 // A direction key always wins, including mid-cast: while a
@@ -736,6 +740,8 @@ impl Mod {
                 // combat-art cast stays aligned for its whole length.
                 crate::features::facing_probe::hold_for(ATTACK_HOLD_TICKS);
             } else {
+                // Blocking or sprinting on the spot: re-armed every tick while
+                // the button is held.
                 crate::features::facing_probe::hold_for(GUARD_HOLD_TICKS);
             }
         } else if let Some(reason) = preturn_reason {
