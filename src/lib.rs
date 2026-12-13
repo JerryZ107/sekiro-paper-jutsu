@@ -406,19 +406,22 @@ fn modify(path: &Path) {
             modification: UnsafeCell::new(modification),
         };
 
-        // Facing-realign calibration probe (docs/朝向回正调研.md). Opt-in: it
-        // patches the camera update, so it stays off unless the marker exists.
-        let facing_probe_enabled = path
-            .parent()
-            .map(|dir| dir.join("facing_probe.enable").is_file())
-            .unwrap_or(false);
-        if facing_probe_enabled {
-            load_console::print_line("安装朝向探针钩子…");
-            if let Err(error) = features::facing_probe::install() {
-                log::error!("facing probe hook install failed: {error:#}");
-                load_console::print_line(&format!("  ✗ 朝向探针钩子安装失败: {error:#}"));
-            } else {
-                load_console::print_line("  ✔ 朝向探针钩子已安装（日志前缀 FACING）");
+        // Facing realign (docs/朝向回正调研.md). The camera hook is the only way
+        // to reach the camera object, so it is always installed; it just fails
+        // softly (and the pre-turn falls back to the synthetic W) on unknown
+        // builds. `facing_probe.enable` additionally turns on the FACING log.
+        let marker = |name: &str| {
+            path.parent()
+                .map(|dir| dir.join(name).is_file())
+                .unwrap_or(false)
+        };
+        let facing_logging = marker("facing_probe.enable");
+        load_console::print_line("安装朝向钩子…");
+        match features::facing_probe::install(facing_logging) {
+            Ok(()) => load_console::print_line(&format!("  ✔ 朝向钩子已安装（日志={facing_logging}）")),
+            Err(error) => {
+                log::error!("facing hook install failed: {error:#}");
+                load_console::print_line(&format!("  ✗ 朝向钩子安装失败，回正退回 3 帧 W: {error:#}"));
             }
         }
 

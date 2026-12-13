@@ -20,7 +20,7 @@ use std::{
     mem,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
     },
 };
 
@@ -35,16 +35,26 @@ type CameraUpdateFn = unsafe extern "system" fn(usize, f32, usize, usize) -> usi
 static CAMERA_HOOK_ORIG: OnceLock<CameraUpdateFn> = OnceLock::new();
 static CAMERA: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 
 /// 15 ticks ≈ 4 lines/second at 60 fps: fast enough to see the yaw move while
 /// the player turns, slow enough that the log stays readable.
 const LOG_EVERY_TICKS: u32 = 15;
 
-/// Install the camera hook. The caller decides whether the probe is wanted; this
-/// function only refuses to patch a target whose prologue does not match the
-/// supported build.
-pub fn install() -> Result<()> {
+/// How many game ticks the forced facing is written.
+///
+/// A live log shows the engine does not overwrite the value between ticks, so a
+/// single write usually holds; the extra frames only matter while the player is
+/// moving or turning the camera, where the target keeps changing and the engine
+/// has its own turn state to fight.
+const REALIGN_FRAMES: u8 = 4;
+
+/// Install the camera hook. `logging` only controls the calibration log; the
+/// hook itself is what makes the facing realign possible, so it is always
+/// installed (the prologue check still guards against unsupported builds).
+pub fn install(logging: bool) -> Result<()> {
     let target = game::CAMERA_UPDATE;
     if !crate::hook_target_ready(target, &game::CAMERA_UPDATE_PREFIX) {
         return Err(anyhow!(
@@ -64,8 +74,20 @@ pub fn install() -> Result<()> {
         .map_err(|_| anyhow!("facing probe hook was already installed"))?;
 
     ENABLED.store(true, Ordering::Release);
-    log::warn!("facing_probe: camera update hook installed (target={target:#x})");
+    LOG_ENABLED.store(logging, Ordering::Release);
+    log::warn!("facing: camera update hook installed (target={target:#x}, logging={logging})");
     Ok(())
+}
+
+/// True once the camera pointer has been captured: from then on the facing can
+/// be written directly instead of synthesising a W press.
+pub fn can_realign() -> bool {
+    ENABLED.load(Ordering::Acquire) && CAMERA.load(Ordering::Acquire) != 0
+}
+
+pub fn request_realign(reason: &str) {
+    REALIGN_HOLD.store(REALIGN_FRAMES, Ordering::Release);
+    log::debug!("FACING_REALIGN requested reason={reason} frames={REALIGN_FRAMES}");
 }
 
 unsafe extern "system" fn camera_detour(camera: usize, arg1: f32, arg2: usize, arg3: usize) -> usize {
@@ -83,6 +105,12 @@ unsafe extern "system" fn camera_detour(camera: usize, arg1: f32, arg2: usize, a
 /// Called once per game tick from the `process_input` detour.
 pub fn tick() {
     if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    if REALIGN_HOLD.load(Ordering::Acquire) > 0 {
+        realign_step();
+    }
+    if !LOG_ENABLED.load(Ordering::Acquire) {
         return;
     }
     let count = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -119,6 +147,39 @@ pub fn tick() {
         rotation[1],
         rotation[2],
         rotation[3],
+    );
+}
+
+/// Write "face where the camera looks" into the physics rotation.
+///
+/// Calibrated from a live run (see the table in `docs/朝向回正调研.md`):
+/// while walking forward the player's `rot[1]` settles at `cam_yaw + 180°`
+/// (walking backwards it is `cam_yaw`), and the other three floats carry the
+/// animation/lean value, so only `rot[1]` is touched.
+fn realign_step() {
+    let remaining = REALIGN_HOLD.fetch_sub(1, Ordering::AcqRel) - 1;
+    let camera = CAMERA.load(Ordering::Acquire);
+    let Some(player) = game::player_ins() else {
+        return;
+    };
+    let Some(physics) = game::player_physics(player) else {
+        return;
+    };
+    if camera == 0 {
+        log::debug!("FACING_REALIGN skipped: camera pointer not captured yet");
+        return;
+    }
+
+    let camera_yaw = unsafe { read_f32(camera + game::CAMERA_YAW_OFFSET) };
+    let target = wrap_pi(camera_yaw + std::f32::consts::PI);
+    let yaw_slot = physics as usize + game::PHYSICS_ROTATION_OFFSET + 4;
+    let previous = unsafe { read_f32(yaw_slot) };
+    unsafe { (yaw_slot as *mut f32).write_unaligned(target) };
+    log::debug!(
+        "FACING_REALIGN write {:.2}deg (was {:.2}deg) cam_yaw={:.2}deg left={remaining}",
+        target.to_degrees(),
+        previous.to_degrees(),
+        camera_yaw.to_degrees(),
     );
 }
 

@@ -713,7 +713,15 @@ impl Mod {
         // the real (uninjected) W state.
         let stick_active = stick.is_some_and(|(x, y)| x.abs() > 0.15 || y.abs() > 0.15);
         if let Some(reason) = preturn_reason {
-            self.inject_pretend_w(w_down, stick_active, reason);
+            if crate::features::facing_probe::can_realign() {
+                // Direct yaw write: no synthetic key, no reliance on the
+                // "walk forward" state machine.
+                crate::features::facing_probe::request_realign(reason);
+            } else {
+                // Camera pointer not captured yet (first seconds, or an
+                // unsupported build): keep the old synthetic-W behaviour.
+                self.inject_pretend_w(w_down, stick_active, reason);
+            }
         }
     }
 }
