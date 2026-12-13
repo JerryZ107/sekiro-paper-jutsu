@@ -17,6 +17,16 @@ pub const SET_SLOT: usize = 0x140D592F0;
 pub const SET_EQUIPED_PROTHSETIC: usize = 0x140A26150;
 pub const PLAYER_DAMAGE_REACTION: usize = 0x140B6E6A0;
 
+/// Per-tick camera update. Its first argument is the camera object itself
+/// (`[camera + 0x174]` = yaw, `[camera + 0x170]` = pitch, radians), which is
+/// the only reliable way to reach it: Sekiro keeps no stable global pointer.
+/// The game calls it with `(camera, float, r8, r9)`; `rdx` is never used.
+pub const CAMERA_UPDATE: usize = 0x14073C260;
+
+/// Camera yaw / pitch inside the camera object.
+pub const CAMERA_YAW_OFFSET: usize = 0x174;
+pub const CAMERA_PITCH_OFFSET: usize = 0x170;
+
 /// PlayerData field holding the live paper-doll (spirit emblem) cap.
 pub const PLAYER_EMBLEM_CAP_OFFSET: usize = 0x146;
 
@@ -30,6 +40,10 @@ pub const PLAYER_DAMAGE_REACTION_PREFIX: [u8; 16] = [
     0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xB8, 0x48,
 ];
 
+pub const CAMERA_UPDATE_PREFIX: [u8; 16] = [
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC,
+];
+
 // objects
 pub const GAME_DATA: usize = 0x143D5AAC0;
 pub const WORLD_DATA: usize = 0x143D7A1E0;
@@ -37,6 +51,13 @@ pub const WORLD_DATA: usize = 0x143D7A1E0;
 // PlayerIns -> module registry -> SprjChrDataModule.
 pub const PLAYER_MODULE_REGISTRY_OFFSET: usize = 0x1ff8;
 pub const CHR_DATA_MODULE_OFFSET: usize = 0x18;
+
+/// Slot in the same module registry holding the physics module.
+pub const PHYSICS_MODULE_SLOT: usize = 0x68;
+
+/// Float4 rotation inside the physics module: `[0.0, yaw, 0.0, 0.0]` in radians.
+/// It is not a quaternion; `atan2(-dx, -dz)` matches the movement direction.
+pub const PHYSICS_ROTATION_OFFSET: usize = 0x70;
 
 //----------------------------------------------------------------------------
 //
@@ -263,6 +284,23 @@ pub fn chr_data_module(player: *mut u8) -> Option<*mut u8> {
 #[inline]
 pub fn player_chr_data_module() -> Option<*mut u8> {
     player_ins().and_then(chr_data_module)
+}
+
+/// Physics module from PlayerIns (`PlayerIns -> module registry -> +0x68`).
+///
+/// Uncached for the same reason as [`chr_data_module`]: the player object is
+/// rebuilt on death/respawn/save load while `WorldData` keeps its address.
+#[inline]
+pub fn player_physics(player: *mut u8) -> Option<*mut u8> {
+    if player.is_null() {
+        return None;
+    }
+    let registry = unsafe { *(player.add(PLAYER_MODULE_REGISTRY_OFFSET) as *const *mut u8) };
+    if registry.is_null() {
+        return None;
+    }
+    let physics = unsafe { *(registry.add(PHYSICS_MODULE_SLOT) as *const *mut u8) };
+    if physics.is_null() { None } else { Some(physics) }
 }
 
 //----------------------------------------------------------------------------

@@ -406,6 +406,22 @@ fn modify(path: &Path) {
             modification: UnsafeCell::new(modification),
         };
 
+        // Facing-realign calibration probe (docs/朝向回正调研.md). Opt-in: it
+        // patches the camera update, so it stays off unless the marker exists.
+        let facing_probe_enabled = path
+            .parent()
+            .map(|dir| dir.join("facing_probe.enable").is_file())
+            .unwrap_or(false);
+        if facing_probe_enabled {
+            load_console::print_line("安装朝向探针钩子…");
+            if let Err(error) = features::facing_probe::install() {
+                log::error!("facing probe hook install failed: {error:#}");
+                load_console::print_line(&format!("  ✗ 朝向探针钩子安装失败: {error:#}"));
+            } else {
+                load_console::print_line("  ✔ 朝向探针钩子已安装（日志前缀 FACING）");
+            }
+        }
+
         if STATE.set(state).is_err() {
             log::error!("Failed to set STATE");
             load_console::print_line("  ✗ 战斗状态初始化失败（UI 继续尝试启动）");
@@ -469,6 +485,9 @@ fn process_input(input_handler: *mut game::InputHandler, arg: usize) -> usize {
         FRAMERATE.tick();
         input_handler.as_mut().expect("input_handler is null")
     };
+
+    // Diagnostic only, and a no-op unless `facing_probe.enable` exists.
+    features::facing_probe::tick();
 
     if GAMEPLAY_LOGIC_ENABLED.load(Ordering::Acquire) && !crate::ui::overlay_open() {
         if let Some(state) = STATE.get() {

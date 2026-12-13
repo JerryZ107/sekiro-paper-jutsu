@@ -7,6 +7,7 @@
 pub mod combat_art;
 pub mod deathblow_paper;
 pub mod emblem_cap;
+pub mod facing_probe;
 pub mod flow;
 pub mod paper_guard;
 pub mod prosthetic;
