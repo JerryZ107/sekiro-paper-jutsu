@@ -719,12 +719,14 @@ impl Mod {
         // the real (uninjected) W state.
         let stick_active = stick.is_some_and(|(x, y)| x.abs() > 0.15 || y.abs() > 0.15);
         let moving = w_down || a_down || s_down || d_down || stick_active;
-        // Face the camera while the player is committed to an action, never while
-        // walking: forcing the yaw during free movement redirects the movement
-        // itself (the travel direction is derived from the facing), which is why
-        // holding it unconditionally made A/S/D walk forward.
+        // One rule: any direction input cancels the realign, everything else
+        // just decides which action keeps it armed. Forcing the yaw while the
+        // character can travel redirects the travel itself (the movement
+        // direction is derived from the facing), which is what turned A/S/D into
+        // "walk forward" when the write was unconditional.
+        let committed = attacking || using_tool || blocking;
         if self.preturn_enabled && crate::features::facing_probe::can_realign() {
-            if moving {
+            if moving || !committed {
                 // A direction key always wins, including mid-cast: while a
                 // charged prosthetic or a combat art is releasing, the player
                 // steering must not be overridden by the realign.
@@ -733,7 +735,7 @@ impl Mod {
                 // Refreshed every tick while the button is held, so a combo or a
                 // combat-art cast stays aligned for its whole length.
                 crate::features::facing_probe::hold_for(ATTACK_HOLD_TICKS);
-            } else if blocking {
+            } else {
                 crate::features::facing_probe::hold_for(GUARD_HOLD_TICKS);
             }
         } else if let Some(reason) = preturn_reason {
