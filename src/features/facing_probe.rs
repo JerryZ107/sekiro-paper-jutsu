@@ -43,10 +43,12 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOLD_ENABLED: AtomicBool = AtomicBool::new(false);
 static DUMP_PENDING: AtomicBool = AtomicBool::new(false);
+static MOVE_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_WRITTEN: AtomicU32 = AtomicU32::new(0);
 static HOLD_TICKS: AtomicU32 = AtomicU32::new(0);
+static MOVE_TICKS: AtomicU32 = AtomicU32::new(0);
 
 /// 15 ticks ≈ 4 lines/second at 60 fps: fast enough to see the yaw move while
 /// the player turns, slow enough that the log stays readable.
@@ -95,6 +97,12 @@ pub fn request_dump() {
     DUMP_PENDING.store(true, Ordering::Release);
 }
 
+/// Periodically log the player manipulator's scalar fields so the "direction
+/// input" field can be identified by pressing keys.
+pub fn enable_move_log(enabled: bool) {
+    MOVE_LOG_ENABLED.store(enabled, Ordering::Release);
+}
+
 /// Keep the forced facing alive for at least `ticks` more ticks, and write it
 /// right away so the action's first frame is already aligned.
 pub fn hold_for(ticks: u8) {
@@ -135,6 +143,12 @@ pub fn tick() {
     }
     if DUMP_PENDING.load(Ordering::Acquire) {
         dump_once();
+    }
+    if MOVE_LOG_ENABLED.load(Ordering::Acquire) {
+        let count = MOVE_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if count % LOG_EVERY_TICKS == 0 {
+            move_log_line();
+        }
     }
     if !LOG_ENABLED.load(Ordering::Acquire) {
         return;
@@ -256,6 +270,33 @@ fn dump_once() {
         let rotation = unsafe { read_f32x4(physics as usize + game::PHYSICS_ROTATION_OFFSET) };
         log::warn!("FACING_DUMP phys={physics:p} rot={rotation:?}");
     }
+}
+
+/// Log the player manipulator object (`ChrIns + 0x58`) as raw floats.
+///
+/// The vanilla "tap a direction -> the character turns a little without moving"
+/// comes from the movement input: the character steers toward the input
+/// direction while the speed is still ramping up from zero. To reuse that path
+/// instead of overwriting `rot[1]`, the move vector has to be located, and the
+/// quickest way is to watch which scalars change while keys are pressed.
+fn move_log_line() {
+    let Some(player) = game::player_ins() else {
+        return;
+    };
+    let manipulator = unsafe { *(player.add(0x58) as *const usize) };
+    let rotation = game::player_physics(player)
+        .map(|physics| unsafe { read_f32x4(physics as usize + game::PHYSICS_ROTATION_OFFSET) })
+        .unwrap_or([f32::NAN; 4]);
+    if manipulator == 0 {
+        log::warn!("FACING_MOVE manipulator=null rot[1]={:.4}", rotation[1]);
+        return;
+    }
+    let mut fields = String::new();
+    for i in 0..16 {
+        let value = unsafe { read_f32(manipulator + i * 4) };
+        fields.push_str(&format!("{i}:{value:.4} "));
+    }
+    log::warn!("FACING_MOVE rot[1]={:.4} {fields}", rotation[1]);
 }
 
 /// Hold mode: force the camera-forward facing on every tick and report how much

@@ -431,6 +431,7 @@ fn modify(path: &Path) {
         if facing_dump {
             features::facing_probe::request_dump();
         }
+        features::facing_probe::enable_move_log(facing_dump);
 
         if STATE.set(state).is_err() {
             log::error!("Failed to set STATE");
