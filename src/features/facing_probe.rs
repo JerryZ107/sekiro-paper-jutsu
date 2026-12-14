@@ -46,6 +46,8 @@ static DUMP_PENDING: AtomicBool = AtomicBool::new(false);
 static MOVE_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static STEER_ENABLED: AtomicBool = AtomicBool::new(false);
 static STEER_LOGGED: AtomicBool = AtomicBool::new(false);
+static MANIP_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+static MANIP_TICKS: AtomicU32 = AtomicU32::new(0);
 static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_WRITTEN: AtomicU32 = AtomicU32::new(0);
@@ -111,6 +113,12 @@ pub fn enable_steer(enabled: bool) {
     STEER_ENABLED.store(enabled, Ordering::Release);
 }
 
+/// Read-only observation of the manipulator slot (`ChrIns+0x58`). No writes —
+/// used to learn which node is the live manipulator before touching it.
+pub fn enable_manip_log(enabled: bool) {
+    MANIP_LOG_ENABLED.store(enabled, Ordering::Release);
+}
+
 /// Keep the forced facing alive for at least `ticks` more ticks, and write it
 /// right away so the action's first frame is already aligned.
 pub fn hold_for(ticks: u8) {
@@ -151,6 +159,12 @@ pub fn tick() {
     }
     if STEER_ENABLED.load(Ordering::Acquire) {
         steer_step();
+    }
+    if MANIP_LOG_ENABLED.load(Ordering::Acquire) {
+        let count = MANIP_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if count % 30 == 0 {
+            manip_log_line();
+        }
     }
     if DUMP_PENDING.load(Ordering::Acquire) {
         dump_once();
@@ -364,6 +378,39 @@ fn steer_step() {
 /// static data lives in `[0x140000000, 0x144500000)`; heap objects do not.
 fn is_heap_pointer(value: usize) -> bool {
     value >= 0x1_0000 && !(0x1400_0000..0x1445_0000).contains(&value)
+}
+
+/// Read-only probe of `ChrIns+0x58`: is it the live manipulator, a static, or a
+/// stale pointer? Everything goes through `ReadProcessMemory`, so an invalid
+/// address cannot fault the game.
+fn manip_log_line() {
+    let Some(player) = game::player_ins() else {
+        return;
+    };
+    let slot = unsafe { *(player.add(0x58) as *const usize) };
+    let readable = crate::memory::is_valid_read_ptr(slot, 0x40);
+    let heap = is_heap_pointer(slot);
+    if !readable {
+        log::warn!("FACING_MANIP slot={slot:#x} unreadable heap={heap}");
+        return;
+    }
+    let mut qwords = String::new();
+    let mut floats = String::new();
+    for i in 0..4 {
+        let value = unsafe { *((slot as *const usize).add(i)) };
+        qwords.push_str(&format!("q{i}={value:#x} "));
+    }
+    for i in [4usize, 5, 6] {
+        let value = unsafe { read_f32(slot + i * 4) };
+        floats.push_str(&format!("f{i}={value:+.4} "));
+    }
+    let vtable_like = {
+        let first = unsafe { *((slot as *const usize)) };
+        (0x1400_1000..0x1429_1bc47).contains(&first)
+    };
+    log::warn!(
+        "FACING_MANIP slot={slot:#x} heap={heap} vtable_like={vtable_like} {qwords}{floats}"
+    );
 }
 
 /// Hold mode: force the camera-forward facing on every tick and report how much

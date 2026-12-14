@@ -437,6 +437,7 @@ fn modify(path: &Path) {
         if facing_steer {
             load_console::print_line("  ✚ 转向模式：喂移动向量（steer）");
         }
+        features::facing_probe::enable_manip_log(marker("facing_manip.enable"));
 
         if STATE.set(state).is_err() {
             log::error!("Failed to set STATE");
