@@ -30,7 +30,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use crate::{game, inventory, memory};
@@ -53,13 +53,15 @@ const DEATHBLOW_DAMAGE_TYPE: u8 = 5;
 /// hits stay in the low thousands, so this is a safe separator.
 const DEFAULT_THRESHOLD: i32 = 10_000;
 
-/// Minimum spacing between two grants, so one deathblow cannot double-pay.
-const DEBOUNCE: Duration = Duration::from_millis(500);
+/// One deathblow can emit several damage events for the same target. Collapse
+/// repeats on the same target within this window into a single payout.
+const DEDUP_WINDOW_MS: u64 = 500;
 
 static INSTANCE: OnceLock<DeathblowPaper> = OnceLock::new();
 static PENDING: AtomicU32 = AtomicU32::new(0);
 static LAST_INFO: AtomicUsize = AtomicUsize::new(0);
-static LAST_ADD_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_COUNTED_TARGET: AtomicU64 = AtomicU64::new(0);
+static LAST_COUNTED_MS: AtomicU64 = AtomicU64::new(0);
 static LOCKED_TYPE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static PROBE: OnceLock<Mutex<TypeProbe>> = OnceLock::new();
 static TIME_ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -169,6 +171,7 @@ pub fn observe_damage(damage_info: *mut c_void) {
     if target_a == player_addr || target_b == player_addr {
         return;
     }
+    let target = if target_a != 0 { target_a } else { target_b };
 
     let hp_damage = unsafe { memory::read_i32(info, INFO_HP_DAMAGE) };
     if hp_damage <= 0 {
@@ -188,12 +191,12 @@ pub fn observe_damage(damage_info: *mut c_void) {
         if locked != 0 {
             let damage_type = unsafe { info.add(locked).read() };
             if damage_type == DEATHBLOW_DAMAGE_TYPE {
-                mark_pending(config, "type5", hp_damage);
+                mark_pending(config, "type5", hp_damage, target);
             } else if deathblow_sized {
                 // The learned byte can be wrong or the type may not be filled
                 // for every deathblow animation; keep the size fallback so a
                 // deathblow is never silently lost.
-                mark_pending(config, "size", hp_damage);
+                mark_pending(config, "size", hp_damage, target);
             } else if config.debug {
                 log::debug!("DEATHBLOW_PAPER skip type={damage_type} at 0x{locked:x} damage={hp_damage}");
             }
@@ -226,24 +229,43 @@ pub fn observe_damage(damage_info: *mut c_void) {
                 );
             }
         }
-        mark_pending(config, "size", hp_damage);
+        mark_pending(config, "size", hp_damage, target);
         return;
     }
 
     if deathblow_sized {
-        mark_pending(config, "size", hp_damage);
+        mark_pending(config, "size", hp_damage, target);
     }
 }
 
-fn mark_pending(config: &DeathblowPaper, reason: &str, hp_damage: i32) {
+fn mark_pending(config: &DeathblowPaper, reason: &str, hp_damage: i32, target: u64) {
+    // One deathblow may surface as several damage events on the same target.
+    // Collapse repeats within the dedup window so it is paid once; a second
+    // real deathblow on a different target is counted separately.
+    let now = now_ms();
+    let last_target = LAST_COUNTED_TARGET.load(Ordering::Acquire);
+    let last_ms = LAST_COUNTED_MS.load(Ordering::Acquire);
+    if last_target == target && now.saturating_sub(last_ms) < DEDUP_WINDOW_MS {
+        if config.debug {
+            log::debug!(
+                "DEATHBLOW_PAPER duplicate target={target:#x} damage={hp_damage}"
+            );
+        }
+        return;
+    }
+    LAST_COUNTED_TARGET.store(target, Ordering::Release);
+    LAST_COUNTED_MS.store(now, Ordering::Release);
     PENDING.fetch_add(1, Ordering::AcqRel);
     if config.debug {
-        log::info!("DEATHBLOW_PAPER detected reason={reason} damage={hp_damage}");
+        log::info!(
+            "DEATHBLOW_PAPER detected reason={reason} damage={hp_damage} target={target:#x}"
+        );
     }
 }
 
-/// Consume one pending deathblow and grant paper dolls. Runs on the input
-/// thread, so the inventory lock is never taken inside the damage hook.
+/// Pay out every confirmed deathblow: each pending count grants `gain` dolls.
+/// Runs on the input thread, so the inventory lock is never taken inside the
+/// damage hook.
 pub fn tick() {
     let Some(config) = INSTANCE.get() else {
         return;
@@ -252,28 +274,30 @@ pub fn tick() {
         PENDING.store(0, Ordering::Release);
         return;
     }
-    if PENDING.swap(0, Ordering::AcqRel) == 0 {
+    let count = PENDING.swap(0, Ordering::AcqRel);
+    if count == 0 {
+        return;
+    }
+    let gain = u64::from(count)
+        .saturating_mul(u64::from(config.gain))
+        .min(u64::from(u16::MAX)) as u16;
+    if gain == 0 {
         return;
     }
 
-    let now = now_ms();
-    let last = LAST_ADD_MS.load(Ordering::Acquire);
-    if last != 0 && now.saturating_sub(last) < DEBOUNCE.as_millis() as u64 {
-        if config.debug {
-            log::debug!("DEATHBLOW_PAPER debounce drop");
-        }
-        return;
-    }
-    LAST_ADD_MS.store(now, Ordering::Release);
-
-    let added = inventory::add_emblems(config.gain);
+    let added = inventory::add_emblems(gain);
     if config.debug {
-        log::info!("DEATHBLOW_PAPER grant requested={} added={}", config.gain, added);
+        log::info!(
+            "DEATHBLOW_PAPER grant requested={} added={} count={}",
+            gain,
+            added,
+            count
+        );
     }
-    if config.debug && added < config.gain {
+    if config.debug && added < gain {
         log::debug!(
             "DEATHBLOW_PAPER wanted {} but added {} (cap full or row missing)",
-            config.gain,
+            gain,
             added
         );
     }
