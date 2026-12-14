@@ -45,6 +45,7 @@ static HOLD_ENABLED: AtomicBool = AtomicBool::new(false);
 static DUMP_PENDING: AtomicBool = AtomicBool::new(false);
 static MOVE_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static STEER_ENABLED: AtomicBool = AtomicBool::new(false);
+static STEER_LOGGED: AtomicBool = AtomicBool::new(false);
 static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_WRITTEN: AtomicU32 = AtomicU32::new(0);
@@ -324,8 +325,18 @@ fn steer_step() {
         return;
     };
     let manipulator = unsafe { *(player.add(0x58) as *const usize) };
-    if manipulator == 0 {
+    if !is_heap_pointer(manipulator) {
+        // `ChrIns+0x58` can point at a static/default manipulator (64-bit address
+        // inside the image); writing into that is what crashed the first attempt.
+        if !STEER_LOGGED.swap(true, Ordering::AcqRel) {
+            log::warn!(
+                "FACING_STEER skip: manipulator={manipulator:#x} is not a heap object (write would crash)"
+            );
+        }
         return;
+    }
+    if !STEER_LOGGED.swap(true, Ordering::AcqRel) {
+        log::warn!("FACING_STEER active: manipulator={manipulator:#x}");
     }
     let camera = CAMERA.load(Ordering::Acquire);
     if camera == 0 {
@@ -347,6 +358,12 @@ fn steer_step() {
             target.to_degrees()
         );
     }
+}
+
+/// Reject the image range and other obviously non-heap addresses. The game's
+/// static data lives in `[0x140000000, 0x144500000)`; heap objects do not.
+fn is_heap_pointer(value: usize) -> bool {
+    value >= 0x1_0000 && !(0x1400_0000..0x1445_0000).contains(&value)
 }
 
 /// Hold mode: force the camera-forward facing on every tick and report how much
