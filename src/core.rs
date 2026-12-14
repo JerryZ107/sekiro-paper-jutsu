@@ -36,6 +36,10 @@ const PRETURN_W_FRAMES: u16 = 3;
 /// Ticks the direct yaw write stays armed while the player gives no direction
 /// input. Re-armed every tick, so two ticks keep it on continuously.
 const IDLE_HOLD_TICKS: u8 = 2;
+/// After any direction input, realign stays cancelled for this many frames
+/// (~1 s at 60 fps) so stopping does not snap the character around. Pressing
+/// guard with the guard switch on overrides the cooldown.
+const MOVE_REALIGN_COOLDOWN: u16 = 60;
 /// Block frames to inject when starting a combo-fired combat art.
 /// Extra settle frames after swapping combat-art slot before mod injects B+A.
 /// After tool lock expires, wait ~1.4s before returning to bare-`t` default.
@@ -66,6 +70,8 @@ pub struct Mod {
     /// Which situations realign the facing. Sourced only from the cfg file; see
     /// [`RealignCfg`]. All four default to on.
     realign: RealignCfg,
+    /// Frames left before the realign is allowed again after a direction input.
+    realign_cooldown: u16,
     /// Synthetic W owned by the pre-turn experiment. While `remaining` is
     /// nonzero, combo direction detection ignores this W.
     pretend_w_down: bool,
@@ -125,6 +131,7 @@ impl Mod {
             prosthetic: ProstheticState::new(),
             disable_block: false,
             realign: realign_cfg_from_text(&cfg_text),
+            realign_cooldown: 0,
             pretend_w_down: false,
             pretend_w_remaining: 0,
             pretend_w_release_after_frame: false,
@@ -716,21 +723,23 @@ impl Mod {
         // the real (uninjected) W state.
         let stick_active = stick.is_some_and(|(x, y)| x.abs() > 0.15 || y.abs() > 0.15);
         let moving = w_down || a_down || s_down || d_down || stick_active;
-        // One switch per situation, all default on. A direction key always wins:
-        // the travel direction is derived from the facing, so forcing the yaw
-        // while walking would turn A/S/D into "walk forward".
-        let realign = self.realign;
+        // A direction input cancels the realign and arms a 1 s cooldown, so
+        // stopping does not immediately snap the character to the camera. The
+        // cooldown is bypassed only by guarding while the guard switch is on.
+        if moving {
+            self.realign_cooldown = MOVE_REALIGN_COOLDOWN;
+        } else if self.realign_cooldown > 0 {
+            self.realign_cooldown -= 1;
+        }
         let sprinting = self.action_frame.held(ArtToken::Sprint);
-        let wanted = !moving
-            && if attacking || using_tool {
-                realign.action
-            } else if blocking {
-                realign.guard
-            } else if sprinting {
-                realign.sprint
-            } else {
-                realign.idle
-            };
+        let wanted = realign_wanted(
+            self.realign,
+            moving,
+            blocking,
+            attacking || using_tool,
+            sprinting,
+            self.realign_cooldown,
+        );
         if crate::features::facing_probe::can_realign() {
             if wanted {
                 crate::features::facing_probe::hold_for(IDLE_HOLD_TICKS);
@@ -874,6 +883,37 @@ fn realign_cfg_from_text(text: &str) -> RealignCfg {
     cfg
 }
 
+/// Decide whether this tick should keep the facing on the camera.
+///
+/// Priority: a direction input always wins; guarding is governed only by the
+/// guard switch and bypasses the post-movement cooldown; every other situation
+/// is blocked while the cooldown runs.
+fn realign_wanted(
+    cfg: RealignCfg,
+    moving: bool,
+    blocking: bool,
+    action: bool,
+    sprinting: bool,
+    cooldown: u16,
+) -> bool {
+    if moving {
+        return false;
+    }
+    if blocking {
+        return cfg.guard;
+    }
+    if cooldown > 0 {
+        return false;
+    }
+    if action {
+        return cfg.action;
+    }
+    if sprinting {
+        return cfg.sprint;
+    }
+    cfg.idle
+}
+
 fn split_cfg_key_value(line: &str) -> Option<(&str, &str)> {
     let body = line.trim().trim_start_matches('#').trim();
     body.split_once([':', '：'])
@@ -993,5 +1033,34 @@ mod availability_tests {
         assert!(cfg.guard && cfg.sprint && cfg.action);
         let cfg = realign_cfg_from_text(include_str!("../res/battle_instinct_zh.cfg"));
         assert!(cfg.guard);
+    }
+
+    #[test]
+    fn realign_gating_follows_move_cooldown_and_guard() {
+        let all = RealignCfg::default();
+        // Walking always cancels, whatever the switches say.
+        assert!(!realign_wanted(all, true, true, true, true, 0));
+        // Idle realign only after the cooldown has run out.
+        assert!(!realign_wanted(all, false, false, false, false, 60));
+        assert!(!realign_wanted(all, false, false, false, false, 1));
+        assert!(realign_wanted(all, false, false, false, false, 0));
+        // Guard bypasses the cooldown, but only when the guard switch is on.
+        assert!(realign_wanted(all, false, true, false, false, 60));
+        let no_guard = RealignCfg {
+            guard: false,
+            ..all
+        };
+        assert!(!realign_wanted(no_guard, false, true, false, false, 60));
+        assert!(!realign_wanted(no_guard, false, true, false, false, 0));
+        // The other switches still gate their own situations after the cooldown.
+        let idle_only = RealignCfg {
+            guard: true,
+            sprint: false,
+            idle: true,
+            action: false,
+        };
+        assert!(!realign_wanted(idle_only, false, false, true, false, 0));
+        assert!(!realign_wanted(idle_only, false, false, false, true, 0));
+        assert!(realign_wanted(idle_only, false, false, false, false, 0));
     }
 }
