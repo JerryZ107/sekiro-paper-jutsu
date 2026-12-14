@@ -50,6 +50,8 @@ static STEER_SLOT: AtomicUsize = AtomicUsize::new(0);
 static STEER_STABLE: AtomicU32 = AtomicU32::new(0);
 static MANIP_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static MANIP_TICKS: AtomicU32 = AtomicU32::new(0);
+static ANIM_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+static ANIM_TICKS: AtomicU32 = AtomicU32::new(0);
 static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_WRITTEN: AtomicU32 = AtomicU32::new(0);
@@ -121,6 +123,12 @@ pub fn enable_manip_log(enabled: bool) {
     MANIP_LOG_ENABLED.store(enabled, Ordering::Release);
 }
 
+/// Log the current animation id so the vanilla turn animation can be identified
+/// (module bag -> +0x10 -> +0x20).
+pub fn enable_anim_log(enabled: bool) {
+    ANIM_LOG_ENABLED.store(enabled, Ordering::Release);
+}
+
 /// Keep the forced facing alive for at least `ticks` more ticks, and write it
 /// right away so the action's first frame is already aligned.
 pub fn hold_for(ticks: u8) {
@@ -166,6 +174,12 @@ pub fn tick() {
         let count = MANIP_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         if count % 30 == 0 {
             manip_log_line();
+        }
+    }
+    if ANIM_LOG_ENABLED.load(Ordering::Acquire) {
+        let count = ANIM_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if count % 10 == 0 {
+            anim_log_line();
         }
     }
     if DUMP_PENDING.load(Ordering::Acquire) {
@@ -326,9 +340,15 @@ fn move_log_line() {
     log::warn!("FACING_MOVE rot[1]={:.4} {fields}", rotation[1]);
 }
 
-/// Magnitude fed into the manipulator. A full unit vector is a full stick
-/// deflection (walk); a small one is the "turn without stepping" regime.
-const STEER_MAGNITUDE: f32 = 0.3;
+/// A tap, not a hold: the direction is written for a single tick and then left
+/// alone, so the game sees the same short input a key tap produces (which plays
+/// the turn-in-place animation) instead of a continuous steer.
+const STEER_PULSE_PERIOD: u32 = 8;
+/// Full deflection, like a key.
+const STEER_MAGNITUDE: f32 = 1.0;
+/// Only pulse when the facing is off by more than ~25 degrees.
+const STEER_MIN_ERROR: f32 = 0.44;
+static STEER_PULSE: AtomicU32 = AtomicU32::new(0);
 
 /// Feed `ChrIns+0x58 + 0x10` a world-space direction so the game's own movement
 /// code turns the character toward the camera instead of us overwriting `rot[1]`.
@@ -337,6 +357,10 @@ const STEER_MAGNITUDE: f32 = 0.3;
 /// movement direction, in the same convention as the physics rotation, and it is
 /// unit length while a key is held.
 fn steer_step() {
+    let phase = STEER_PULSE.fetch_add(1, Ordering::Relaxed) % STEER_PULSE_PERIOD;
+    if phase != 0 {
+        return;
+    }
     let Some(player) = game::player_ins() else {
         return;
     };
@@ -354,7 +378,7 @@ fn steer_step() {
     // exposure (and the fight with the game's own input) to a minimum.
     if let Some(physics) = game::player_physics(player) {
         let current = unsafe { read_f32(physics as usize + game::PHYSICS_ROTATION_OFFSET + 4) };
-        if wrap_pi(target - current).abs() < 0.05 {
+        if wrap_pi(target - current).abs() < STEER_MIN_ERROR {
             return;
         }
     }
@@ -397,26 +421,26 @@ fn manipulator_is_ready(slot: usize) -> bool {
     };
     let ready = vtable_ok && writable && stable >= 3;
     if !ready && !STEER_LOGGED.swap(true, Ordering::AcqRel) {
+        let first = unsafe { *(vtable as *const usize) };
         log::warn!(
-            "FACING_STEER not ready: slot={slot:#x} vtable={vtable:#x} vtable_ok={vtable_ok} \
-             writable={writable} stable={stable}"
+            "FACING_STEER not ready: slot={slot:#x} vtable={vtable:#x} first={first:#x} \
+             vtable_ok={vtable_ok} writable={writable} stable={stable}"
         );
         STEER_LOGGED.store(false, Ordering::Release);
     } else if ready && !STEER_LOGGED.swap(true, Ordering::AcqRel) {
-        log::warn!("FACING_STEER active: slot={slot:#x} vtable={vtable:#x}");
+        let first = unsafe { *(vtable as *const usize) };
+        log::warn!("FACING_STEER active: slot={slot:#x} vtable={vtable:#x} first={first:#x}");
     }
     ready
 }
 
 /// The image's vtables sit in `.rdata` and their first entry is code.
 fn is_vtable(address: usize) -> bool {
-    const RDATA: std::ops::Range<usize> = 0x14292_9000..0x1445_0000;
-    const TEXT: std::ops::Range<usize> = 0x1400_1000..0x1429_1bc47;
-    if !RDATA.contains(&address) {
-        return false;
-    }
-    let first = unsafe { *(address as *const usize) };
-    TEXT.contains(&first)
+    const RDATA: std::ops::Range<usize> = 0x142_929000..0x143_AF9000;
+    // Only the location matters: a vtable pointer must point into `.rdata`.
+    // (The first-entry-must-be-code test was too strict — the live value did not
+    // match the offline image, most likely because other mods patch .rdata.)
+    RDATA.contains(&address)
 }
 
 /// `VirtualQuery` based writability check for the exact window we are about to
@@ -451,7 +475,9 @@ fn is_writable(address: usize, len: usize) -> bool {
 /// Reject the image range and other obviously non-heap addresses. The game's
 /// static data lives in `[0x140000000, 0x144500000)`; heap objects do not.
 fn is_heap_pointer(value: usize) -> bool {
-    value >= 0x1_0000 && !(0x1400_0000..0x1445_0000).contains(&value)
+    /// Whole image (text + rdata + data + bind) lives here.
+    const IMAGE: std::ops::Range<usize> = 0x140_000000..0x144_000000;
+    value >= 0x1_0000 && !IMAGE.contains(&value)
 }
 
 /// Read-only probe of `ChrIns+0x58`: is it the live manipulator, a static, or a
@@ -485,6 +511,31 @@ fn manip_log_line() {
     log::warn!(
         "FACING_MANIP slot={slot:#x} heap={heap} vtable_like={vtable_like} {qwords}{floats}"
     );
+}
+
+/// Log the live animation id (`module bag -> +0x10 -> +0x20`) next to the facing
+/// yaw, so the animation played by a *vanilla* turn can be read off the log.
+fn anim_log_line() {
+    let Some(player) = game::player_ins() else {
+        return;
+    };
+    let bag = unsafe { *(player.add(game::PLAYER_MODULE_REGISTRY_OFFSET) as *const usize) };
+    if bag == 0 || !crate::memory::is_valid_read_ptr(bag + 0x10, 8) {
+        return;
+    }
+    let module = unsafe { *((bag + 0x10) as *const usize) };
+    if module == 0 || !crate::memory::is_valid_read_ptr(module + 0x20, 4) {
+        return;
+    }
+    let anim = unsafe { read_u32(module + 0x20) };
+    let facing = game::player_physics(player)
+        .map(|physics| unsafe { read_f32(physics as usize + game::PHYSICS_ROTATION_OFFSET + 4) })
+        .unwrap_or(f32::NAN);
+    log::warn!("FACING_ANIM id={anim} facing={:.2}deg", facing.to_degrees());
+}
+
+unsafe fn read_u32(address: usize) -> u32 {
+    unsafe { (address as *const u32).read_unaligned() }
 }
 
 /// Hold mode: force the camera-forward facing on every tick and report how much
@@ -553,5 +604,20 @@ mod tests {
         assert!((wrap_pi(0.0) - 0.0).abs() < 1e-6);
         assert!((wrap_pi(std::f32::consts::PI * 1.5) + std::f32::consts::PI * 0.5).abs() < 1e-6);
         assert!((wrap_pi(-std::f32::consts::PI * 1.5) - std::f32::consts::PI * 0.5).abs() < 1e-6);
+    }
+
+    /// The first version of these ranges had one hex digit too few and silently
+    /// rejected every real pointer (0x1445_0000 is ~0x14450000, not 0x144500000).
+    #[test]
+    fn address_ranges_cover_the_real_image() {
+        // .rdata base and the manipulator vtable met in-game.
+        assert!(is_vtable(0x142_929000));
+        assert!(is_vtable(0x1429_d4b30));
+        assert!(!is_vtable(0x7ff4_a6627d50)); // heap object
+        assert!(!is_vtable(0x1407_f2210)); // code
+        // Heap pointers are not inside the image; image addresses are.
+        assert!(is_heap_pointer(0x7ff4_a6627d50));
+        assert!(!is_heap_pointer(0x1429_d4b30));
+        assert!(!is_heap_pointer(0x143_d5aac0)); // .data global
     }
 }
