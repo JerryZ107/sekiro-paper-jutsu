@@ -38,8 +38,11 @@ const PRETURN_W_FRAMES: u16 = 3;
 const IDLE_HOLD_TICKS: u8 = 2;
 /// After any direction input, realign stays cancelled for this many frames
 /// (~0.75 s at 60 fps) so stopping does not snap the character around. Pressing
-/// guard with the guard switch on overrides the cooldown.
-const MOVE_REALIGN_COOLDOWN: u16 = 45;
+/// guard with the guard switch on overrides the cooldown. Overridable through
+/// the cfg (`回正冷却` / `realign cooldown`, in frames).
+const DEFAULT_REALIGN_COOLDOWN: u16 = 45;
+/// Upper bound for the cfg value; 10 s is far beyond anything usable.
+const MAX_REALIGN_COOLDOWN: u16 = 600;
 /// Block frames to inject when starting a combo-fired combat art.
 /// Extra settle frames after swapping combat-art slot before mod injects B+A.
 /// After tool lock expires, wait ~1.4s before returning to bare-`t` default.
@@ -727,7 +730,7 @@ impl Mod {
         // stopping does not immediately snap the character to the camera. The
         // cooldown is bypassed only by guarding while the guard switch is on.
         if moving {
-            self.realign_cooldown = MOVE_REALIGN_COOLDOWN;
+            self.realign_cooldown = self.realign.cooldown;
         } else if self.realign_cooldown > 0 {
             self.realign_cooldown -= 1;
         }
@@ -850,6 +853,8 @@ pub struct RealignCfg {
     pub idle: bool,
     /// Attacking, casting a combat art or using a prosthetic.
     pub action: bool,
+    /// Frames the realign stays cancelled after a direction input.
+    pub cooldown: u16,
 }
 
 impl Default for RealignCfg {
@@ -859,6 +864,7 @@ impl Default for RealignCfg {
             sprint: true,
             idle: true,
             action: true,
+            cooldown: DEFAULT_REALIGN_COOLDOWN,
         }
     }
 }
@@ -877,10 +883,25 @@ fn realign_cfg_from_text(text: &str) -> RealignCfg {
             "冲刺回正" | "sprint realign" | "sprint realign enabled" => cfg.sprint = enabled,
             "站立回正" | "idle realign" | "standing realign" => cfg.idle = enabled,
             "攻击回正" | "action realign" | "attack realign" => cfg.action = enabled,
+            "回正冷却" | "回正冷却帧" | "realign cooldown" | "realign cooldown frames" => {
+                if let Some(frames) = parse_cfg_u16(value) {
+                    cfg.cooldown = frames.min(MAX_REALIGN_COOLDOWN);
+                }
+            }
             _ => {}
         }
     }
     cfg
+}
+
+/// Parse a decimal frame count; the trailing unit words (`帧`, `f`, `frames`) are
+/// ignored, so `回正冷却: 30帧` and `realign cooldown: 30` both work.
+fn parse_cfg_u16(raw: &str) -> Option<u16> {
+    let digits: String = raw.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Decide whether this tick should keep the facing on the camera.
@@ -1033,6 +1054,14 @@ mod availability_tests {
         assert!(cfg.guard && cfg.sprint && cfg.action);
         let cfg = realign_cfg_from_text(include_str!("../res/battle_instinct_zh.cfg"));
         assert!(cfg.guard);
+
+        // Cooldown is a frame count, with an optional unit word.
+        assert_eq!(realign_cfg_from_text("").cooldown, DEFAULT_REALIGN_COOLDOWN);
+        assert_eq!(realign_cfg_from_text("回正冷却: 30").cooldown, 30);
+        assert_eq!(realign_cfg_from_text("回正冷却：30帧").cooldown, 30);
+        assert_eq!(realign_cfg_from_text("realign cooldown: 12").cooldown, 12);
+        assert_eq!(realign_cfg_from_text("realign cooldown: abc").cooldown, DEFAULT_REALIGN_COOLDOWN);
+        assert_eq!(realign_cfg_from_text("回正冷却: 9999").cooldown, MAX_REALIGN_COOLDOWN);
     }
 
     #[test]
@@ -1058,6 +1087,7 @@ mod availability_tests {
             sprint: false,
             idle: true,
             action: false,
+            ..all
         };
         assert!(!realign_wanted(idle_only, false, false, true, false, 0));
         assert!(!realign_wanted(idle_only, false, false, false, true, 0));
