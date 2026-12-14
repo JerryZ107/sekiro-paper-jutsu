@@ -71,7 +71,8 @@ pub struct Mod {
     combat_art: CombatArtState,
     disable_block: bool,
     /// Which situations realign the facing. Sourced only from the cfg file; see
-    /// [`RealignCfg`]. All four default to on.
+    /// [`RealignCfg`]. Guard and sprint default to on; idle and action default
+    /// to off.
     realign: RealignCfg,
     /// Frames left before the realign is allowed again after a direction input.
     realign_cooldown: u16,
@@ -871,8 +872,8 @@ impl Default for RealignCfg {
         Self {
             guard: true,
             sprint: true,
-            idle: true,
-            action: true,
+            idle: false,
+            action: false,
             cooldown: DEFAULT_REALIGN_COOLDOWN,
         }
     }
@@ -1051,18 +1052,21 @@ mod availability_tests {
     #[test]
     fn realign_switches_default_on_and_parse_cfg_offs() {
         let cfg = realign_cfg_from_text("");
-        assert!(cfg.guard && cfg.sprint && cfg.idle && cfg.action);
+        assert!(cfg.guard && cfg.sprint);
+        assert!(!cfg.idle && !cfg.action, "idle/action realign default to off");
 
         let cfg = realign_cfg_from_text("deflect realign: off\n冲刺回正: 关\n站立回正：关");
         assert!(!cfg.guard, "deflect realign: off must disable the guard realign");
         assert!(!cfg.sprint, "冲刺回正: 关 must disable the sprint realign");
         assert!(!cfg.idle, "站立回正：关 must disable the idle realign");
-        assert!(cfg.action, "untouched switches keep their default");
+        assert!(!cfg.action, "untouched switches keep their default");
 
         let cfg = realign_cfg_from_text(include_str!("../res/battle_instinct.cfg"));
-        assert!(cfg.guard && cfg.sprint && cfg.action);
+        assert!(cfg.guard && cfg.sprint);
+        assert!(!cfg.idle && !cfg.action);
         let cfg = realign_cfg_from_text(include_str!("../res/battle_instinct_zh.cfg"));
-        assert!(cfg.guard);
+        assert!(cfg.guard && cfg.sprint);
+        assert!(!cfg.idle && !cfg.action);
 
         // Cooldown is a frame count, with an optional unit word.
         assert_eq!(realign_cfg_from_text("").cooldown, DEFAULT_REALIGN_COOLDOWN);
@@ -1075,7 +1079,14 @@ mod availability_tests {
 
     #[test]
     fn realign_gating_follows_move_cooldown_and_guard() {
-        let all = RealignCfg::default();
+        // The gating tests need every switch on, independent of the defaults.
+        let all = RealignCfg {
+            guard: true,
+            sprint: true,
+            idle: true,
+            action: true,
+            ..RealignCfg::default()
+        };
         // Walking always cancels, whatever the switches say.
         assert!(!realign_wanted(all, true, true, true, true, 0));
         // Idle realign only after the cooldown has run out.
