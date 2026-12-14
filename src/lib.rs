@@ -432,6 +432,9 @@ fn modify(path: &Path) {
             features::facing_probe::request_dump();
         }
         features::facing_probe::enable_anim_log(marker("facing_anim.enable"));
+        // Diagnostics: leave the facing alone entirely so vanilla behaviour can
+        // be observed (the realign otherwise masks it every single frame).
+        features::facing_probe::disable_realign(marker("facing_off.enable"));
 
         if STATE.set(state).is_err() {
             log::error!("Failed to set STATE");

@@ -743,8 +743,17 @@ impl Mod {
             sprinting,
             self.realign_cooldown,
         );
-        if crate::features::facing_probe::can_realign() {
+        if crate::features::facing_probe::realign_disabled() {
+            // `facing_off.enable`: hands off the facing completely, including the
+            // synthetic-W fallback, so vanilla behaviour can be observed.
+            crate::features::facing_probe::cancel_hold();
+        } else if crate::features::facing_probe::can_realign() {
             if wanted {
+                // The native-turn experiments (manipulator move-vector
+                // injection, BehaviorTurn forced turn, direct TimeAct request)
+                // never reproduced the vanilla turn animation; see
+                // `docs/转身动画接口调研.md` §7–§8. The realign is the direct
+                // yaw write: correct facing, no turn animation.
                 crate::features::facing_probe::hold_for(IDLE_HOLD_TICKS);
             } else {
                 crate::features::facing_probe::cancel_hold();

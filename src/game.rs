@@ -55,6 +55,9 @@ pub const CHR_DATA_MODULE_OFFSET: usize = 0x18;
 /// Slot in the same module registry holding the physics module.
 pub const PHYSICS_MODULE_SLOT: usize = 0x68;
 
+/// `ChrIns + 0x50` — ChrCtrl (used by the structural dump).
+pub const CHR_CTRL_OFFSET: usize = 0x50;
+
 /// Float4 rotation inside the physics module: `[0.0, yaw, 0.0, 0.0]` in radians.
 /// It is not a quaternion; `atan2(-dx, -dz)` matches the movement direction.
 pub const PHYSICS_ROTATION_OFFSET: usize = 0x70;

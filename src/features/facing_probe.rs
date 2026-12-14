@@ -1,31 +1,34 @@
-//! Facing-realign probe 鈥?diagnostic only, never writes game state.
+//! Facing realign: the camera hook, the yaw writer, and read-only diagnostics.
 //!
-//! The research in `docs/鏈濆悜鍥炴璋冪爺.md` needs two numbers that can only be
-//! calibrated in a live game:
+//! The research trail lives in `docs/朝向回正调研.md` and
+//! `docs/转身动画接口调研.md`. Everything that only served an abandoned
+//! experiment (manipulator move-vector injection, `BehaviorTurn` forced turn,
+//! `SprjChrTimeActModule::RequestTimeAct`) has been removed; the conclusions are
+//! kept in those documents.
 //!
-//! * the player's facing yaw (`physics module + 0x70`, second float), and
-//! * the camera yaw (`camera + 0x174`).
+//! ## Why the camera needs a hook
 //!
-//! Sekiro keeps no stable global pointer to the camera object, but
-//! [`game::CAMERA_UPDATE`] receives it as its first argument every tick, so the
-//! probe hooks that function and caches the pointer. Everything else is read
-//! only 鈥?no writes to the camera or to the physics module.
+//! The realign target is "where the camera looks", and Sekiro keeps no stable
+//! global pointer to the camera object. [`game::CAMERA_UPDATE`] receives it as
+//! its first argument every tick, so the probe hooks that function and caches
+//! the pointer. Everything else is read only.
 //!
-//! Enable it by dropping `facing_probe.enable` next to the DLL. The probe then
-//! logs one `FACING` line every [`LOG_EVERY_TICKS`] ticks, which is enough to
-//! walk around, turn the camera and read off the sign/offset of the yaw pair.
+//! ## Markers
 //!
-//! `facing_hold.enable` additionally forces the camera-forward facing **every**
-//! tick and logs how much the game changed the field behind our back. That is
-//! how "who owns `rot[1]` in state X" is measured (attack, guard, combat art,
-//! prosthetic): a `-ENGINE` delta means the animation re-wrote it after us.
+//! | marker | effect |
+//! |---|---|
+//! | `facing_probe.enable` | log one `FACING` line every [`LOG_EVERY_TICKS`] ticks |
+//! | `facing_hold.enable` | force the camera-forward facing every tick and report engine write-backs |
+//! | `facing_dump.enable` | one-shot structural dump (module bag, ChrCtrl vtable) |
+//! | `facing_anim.enable` | log the live animation id whenever it changes |
+//! | `facing_off.enable` | leave the facing completely alone (observe vanilla behaviour) |
 
 use std::{
     ffi::c_void,
     mem,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -44,13 +47,17 @@ static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOLD_ENABLED: AtomicBool = AtomicBool::new(false);
 static DUMP_PENDING: AtomicBool = AtomicBool::new(false);
 static ANIM_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
-static ANIM_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Combined key of the watched animation ids, so [`anim_log_line`] only emits a
+/// line when something actually changed.
+static ANIM_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
 static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_WRITTEN: AtomicU32 = AtomicU32::new(0);
 static HOLD_TICKS: AtomicU32 = AtomicU32::new(0);
+/// `facing_off.enable`: leave the facing alone so vanilla behaviour is visible.
+static REALIGN_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// 15 ticks 鈮?4 lines/second at 60 fps: fast enough to see the yaw move while
+/// 15 ticks ≈ 4 lines/second at 60 fps: fast enough to see the yaw move while
 /// the player turns, slow enough that the log stays readable.
 const LOG_EVERY_TICKS: u32 = 15;
 
@@ -91,14 +98,27 @@ pub fn can_realign() -> bool {
     ENABLED.load(Ordering::Acquire) && CAMERA.load(Ordering::Acquire) != 0
 }
 
+/// Turn every facing write off, including the synthetic-W fallback
+/// (`facing_off.enable`).
+pub fn disable_realign(disabled: bool) {
+    REALIGN_DISABLED.store(disabled, Ordering::Release);
+    if disabled {
+        log::warn!("facing: realign disabled by marker (mod will not touch the facing)");
+    }
+}
+
+/// True when `facing_off.enable` is present, i.e. the mod must not realign.
+pub fn realign_disabled() -> bool {
+    REALIGN_DISABLED.load(Ordering::Acquire)
+}
+
 /// Ask for a one-shot structural dump (ChrCtrl candidate, module bag, physics)
 /// on the next tick where the player exists. Enabled by `facing_dump.enable`.
 pub fn request_dump() {
     DUMP_PENDING.store(true, Ordering::Release);
 }
 
-/// Log the current animation id so the vanilla turn animation can be identified
-/// (module bag -> +0x10 -> +0x20).
+/// Log the live animation id so a vanilla turn can be identified.
 pub fn enable_anim_log(enabled: bool) {
     ANIM_LOG_ENABLED.store(enabled, Ordering::Release);
 }
@@ -142,10 +162,9 @@ pub fn tick() {
         hold_step();
     }
     if ANIM_LOG_ENABLED.load(Ordering::Acquire) {
-        let count = ANIM_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        if count % 10 == 0 {
-            anim_log_line();
-        }
+        // Every tick: a tap-turn animation lasts a few dozen frames and must
+        // not be aliased away by a coarse sampler.
+        anim_log_line();
     }
     if DUMP_PENDING.load(Ordering::Acquire) {
         dump_once();
@@ -190,12 +209,6 @@ pub fn tick() {
     );
 }
 
-/// Write "face where the camera looks" into the physics rotation.
-///
-/// Calibrated from a live run (see the table in `docs/鏈濆悜鍥炴璋冪爺.md`):
-/// while walking forward the player's `rot[1]` settles at `cam_yaw + 180掳`
-/// (walking backwards it is `cam_yaw`), and the other three floats carry the
-/// animation/lean value, so only `rot[1]` is touched.
 fn realign_step() {
     write_facing("tick");
     let current = REALIGN_HOLD.load(Ordering::Acquire);
@@ -204,6 +217,12 @@ fn realign_step() {
     }
 }
 
+/// Write "face where the camera looks" into the physics rotation.
+///
+/// Calibrated from a live run (see `docs/朝向回正调研.md`): while walking
+/// forward the player's `rot[1]` settles at `cam_yaw + 180°` (walking backwards
+/// it is `cam_yaw`), and the other three floats carry the animation/lean value,
+/// so only `rot[1]` is touched.
 fn write_facing(reason: &str) {
     let camera = CAMERA.load(Ordering::Acquire);
     let Some(player) = game::player_ins() else {
@@ -231,12 +250,6 @@ fn write_facing(reason: &str) {
 }
 
 /// One-shot structural dump used while mapping the ChrCtrl vtable.
-///
-/// `ChrIns + 0x50` is documented by the modding community as ChrCtrl, but the
-/// static search could not confirm which class that is: the constructor zeroes
-/// the slot and the object is attached later. Dumping the live object, its
-/// vtable and the module bag lets the offline analysis name the class and pick
-/// the "turn toward target" virtual out of the table.
 fn dump_once() {
     let Some(player) = game::player_ins() else {
         return; // no player yet, keep the request pending
@@ -253,7 +266,7 @@ fn dump_once() {
         }
     }
 
-    let obj = unsafe { *(player.add(0x50) as *const usize) };
+    let obj = unsafe { *(player.add(game::CHR_CTRL_OFFSET) as *const usize) };
     log::warn!("FACING_DUMP chr+0x50={obj:#x}");
     if obj != 0 {
         let vtable = unsafe { *(obj as *const usize) };
@@ -272,25 +285,52 @@ fn dump_once() {
     }
 }
 
-/// Log the live animation id (`module bag -> +0x10 -> +0x20`) next to the facing
-/// yaw, so the animation played by a *vanilla* turn can be read off the log.
+/// Log every change of the live animation id.
+///
+/// Four candidate slots are dumped together because which module holds the
+/// current action is not confirmed for Sekiro, and a wrong guess would cost a
+/// whole game restart. The line is emitted only when a watched id changes, so a
+/// short turn animation cannot slip past a coarse sampler.
 fn anim_log_line() {
     let Some(player) = game::player_ins() else {
         return;
     };
     let bag = unsafe { *(player.add(game::PLAYER_MODULE_REGISTRY_OFFSET) as *const usize) };
-    if bag == 0 || !crate::memory::is_valid_read_ptr(bag + 0x10, 8) {
+    if bag == 0 {
         return;
     }
-    let module = unsafe { *((bag + 0x10) as *const usize) };
-    if module == 0 || !crate::memory::is_valid_read_ptr(module + 0x20, 4) {
+    // (module slot, forward offset) candidates for "current animation id".
+    const WATCH: [(usize, usize); 4] =
+        [(0x10, 0x20), (0x10, 0x24), (0x18, 0x20), (0x28, 0x20)];
+    let mut ids = [u32::MAX; 4];
+    for (index, (slot, forward)) in WATCH.iter().enumerate() {
+        if !crate::memory::is_valid_read_ptr(bag + slot, 8) {
+            continue;
+        }
+        let module = unsafe { *((bag + slot) as *const usize) };
+        if module == 0 || !crate::memory::is_valid_read_ptr(module + forward, 4) {
+            continue;
+        }
+        ids[index] = unsafe { read_u32(module + forward) };
+    }
+    let mut key = 0u64;
+    for id in ids {
+        key = key.rotate_left(16) ^ u64::from(id);
+    }
+    if ANIM_KEY.swap(key, Ordering::AcqRel) == key {
         return;
     }
-    let anim = unsafe { read_u32(module + 0x20) };
     let facing = game::player_physics(player)
         .map(|physics| unsafe { read_f32(physics as usize + game::PHYSICS_ROTATION_OFFSET + 4) })
         .unwrap_or(f32::NAN);
-    log::warn!("FACING_ANIM id={anim} facing={:.2}deg", facing.to_degrees());
+    log::warn!(
+        "FACING_ANIM ids=[bag10+20={} bag10+24={} bag18+20={} bag28+20={}] facing={:.2}deg",
+        ids[0],
+        ids[1],
+        ids[2],
+        ids[3],
+        facing.to_degrees(),
+    );
 }
 
 unsafe fn read_u32(address: usize) -> u32 {
@@ -364,5 +404,4 @@ mod tests {
         assert!((wrap_pi(std::f32::consts::PI * 1.5) + std::f32::consts::PI * 0.5).abs() < 1e-6);
         assert!((wrap_pi(-std::f32::consts::PI * 1.5) - std::f32::consts::PI * 0.5).abs() < 1e-6);
     }
-
 }
