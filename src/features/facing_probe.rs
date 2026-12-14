@@ -44,6 +44,7 @@ static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOLD_ENABLED: AtomicBool = AtomicBool::new(false);
 static DUMP_PENDING: AtomicBool = AtomicBool::new(false);
 static MOVE_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+static STEER_ENABLED: AtomicBool = AtomicBool::new(false);
 static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_WRITTEN: AtomicU32 = AtomicU32::new(0);
@@ -103,6 +104,12 @@ pub fn enable_move_log(enabled: bool) {
     MOVE_LOG_ENABLED.store(enabled, Ordering::Release);
 }
 
+/// Steer mode: instead of overwriting the facing, feed the player manipulator a
+/// small world-space move direction and let the game turn the character itself.
+pub fn enable_steer(enabled: bool) {
+    STEER_ENABLED.store(enabled, Ordering::Release);
+}
+
 /// Keep the forced facing alive for at least `ticks` more ticks, and write it
 /// right away so the action's first frame is already aligned.
 pub fn hold_for(ticks: u8) {
@@ -140,6 +147,9 @@ pub fn tick() {
         realign_step();
     } else if HOLD_ENABLED.load(Ordering::Acquire) {
         hold_step();
+    }
+    if STEER_ENABLED.load(Ordering::Acquire) {
+        steer_step();
     }
     if DUMP_PENDING.load(Ordering::Acquire) {
         dump_once();
@@ -297,6 +307,46 @@ fn move_log_line() {
         fields.push_str(&format!("{i}:{value:.4} "));
     }
     log::warn!("FACING_MOVE rot[1]={:.4} {fields}", rotation[1]);
+}
+
+/// Magnitude fed into the manipulator. A full unit vector is a full stick
+/// deflection (walk); a small one is the "turn without stepping" regime.
+const STEER_MAGNITUDE: f32 = 0.3;
+
+/// Feed `ChrIns+0x58 + 0x10` a world-space direction so the game's own movement
+/// code turns the character toward the camera instead of us overwriting `rot[1]`.
+///
+/// Calibration from the live log: the vector is `(-sin yaw, 0, -cos yaw)` of the
+/// movement direction, in the same convention as the physics rotation, and it is
+/// unit length while a key is held.
+fn steer_step() {
+    let Some(player) = game::player_ins() else {
+        return;
+    };
+    let manipulator = unsafe { *(player.add(0x58) as *const usize) };
+    if manipulator == 0 {
+        return;
+    }
+    let camera = CAMERA.load(Ordering::Acquire);
+    if camera == 0 {
+        return;
+    }
+    let camera_yaw = unsafe { read_f32(camera + game::CAMERA_YAW_OFFSET) };
+    let target = wrap_pi(camera_yaw + std::f32::consts::PI);
+    let x = -target.sin() * STEER_MAGNITUDE;
+    let z = -target.cos() * STEER_MAGNITUDE;
+    unsafe {
+        (manipulator as *mut f32).write_unaligned(x);
+        ((manipulator + 0x14) as *mut f32).write_unaligned(0.0);
+        ((manipulator + 0x18) as *mut f32).write_unaligned(z);
+    }
+    let count = HOLD_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if count % LOG_EVERY_TICKS == 0 {
+        log::debug!(
+            "FACING_STEER target={:.2}deg vec=({x:+.3}, 0, {z:+.3})",
+            target.to_degrees()
+        );
+    }
 }
 
 /// Hold mode: force the camera-forward facing on every tick and report how much
