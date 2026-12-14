@@ -46,6 +46,8 @@ static DUMP_PENDING: AtomicBool = AtomicBool::new(false);
 static MOVE_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static STEER_ENABLED: AtomicBool = AtomicBool::new(false);
 static STEER_LOGGED: AtomicBool = AtomicBool::new(false);
+static STEER_SLOT: AtomicUsize = AtomicUsize::new(0);
+static STEER_STABLE: AtomicU32 = AtomicU32::new(0);
 static MANIP_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static MANIP_TICKS: AtomicU32 = AtomicU32::new(0);
 static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
@@ -339,18 +341,8 @@ fn steer_step() {
         return;
     };
     let manipulator = unsafe { *(player.add(0x58) as *const usize) };
-    if !is_heap_pointer(manipulator) {
-        // `ChrIns+0x58` can point at a static/default manipulator (64-bit address
-        // inside the image); writing into that is what crashed the first attempt.
-        if !STEER_LOGGED.swap(true, Ordering::AcqRel) {
-            log::warn!(
-                "FACING_STEER skip: manipulator={manipulator:#x} is not a heap object (write would crash)"
-            );
-        }
+    if !manipulator_is_ready(manipulator) {
         return;
-    }
-    if !STEER_LOGGED.swap(true, Ordering::AcqRel) {
-        log::warn!("FACING_STEER active: manipulator={manipulator:#x}");
     }
     let camera = CAMERA.load(Ordering::Acquire);
     if camera == 0 {
@@ -358,6 +350,14 @@ fn steer_step() {
     }
     let camera_yaw = unsafe { read_f32(camera + game::CAMERA_YAW_OFFSET) };
     let target = wrap_pi(camera_yaw + std::f32::consts::PI);
+    // Only steer while the facing is actually off; writing every tick keeps the
+    // exposure (and the fight with the game's own input) to a minimum.
+    if let Some(physics) = game::player_physics(player) {
+        let current = unsafe { read_f32(physics as usize + game::PHYSICS_ROTATION_OFFSET + 4) };
+        if wrap_pi(target - current).abs() < 0.05 {
+            return;
+        }
+    }
     let x = -target.sin() * STEER_MAGNITUDE;
     let z = -target.cos() * STEER_MAGNITUDE;
     unsafe {
@@ -371,6 +371,80 @@ fn steer_step() {
             "FACING_STEER target={:.2}deg vec=({x:+.3}, 0, {z:+.3})",
             target.to_degrees()
         );
+    }
+}
+
+/// True only when `slot` is the live manipulator and its move-vector window is
+/// writable: readable via `ReadProcessMemory`, first qword is a real vtable into
+/// `.rdata`, the page is committed+writable per `VirtualQuery`, and the same
+/// pointer has been seen for a few ticks (a rebuilt world replaces it).
+fn manipulator_is_ready(slot: usize) -> bool {
+    if slot == 0 {
+        return false;
+    }
+    if !crate::memory::is_valid_read_ptr(slot, 0x20) {
+        return false;
+    }
+    let vtable = unsafe { *(slot as *const usize) };
+    let vtable_ok = is_vtable(vtable);
+    let writable = is_writable(slot + 0x10, 0x0c);
+    let previous = STEER_SLOT.swap(slot, Ordering::AcqRel);
+    let stable = if previous == slot {
+        STEER_STABLE.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        STEER_STABLE.store(1, Ordering::Release);
+        1
+    };
+    let ready = vtable_ok && writable && stable >= 3;
+    if !ready && !STEER_LOGGED.swap(true, Ordering::AcqRel) {
+        log::warn!(
+            "FACING_STEER not ready: slot={slot:#x} vtable={vtable:#x} vtable_ok={vtable_ok} \
+             writable={writable} stable={stable}"
+        );
+        STEER_LOGGED.store(false, Ordering::Release);
+    } else if ready && !STEER_LOGGED.swap(true, Ordering::AcqRel) {
+        log::warn!("FACING_STEER active: slot={slot:#x} vtable={vtable:#x}");
+    }
+    ready
+}
+
+/// The image's vtables sit in `.rdata` and their first entry is code.
+fn is_vtable(address: usize) -> bool {
+    const RDATA: std::ops::Range<usize> = 0x14292_9000..0x1445_0000;
+    const TEXT: std::ops::Range<usize> = 0x1400_1000..0x1429_1bc47;
+    if !RDATA.contains(&address) {
+        return false;
+    }
+    let first = unsafe { *(address as *const usize) };
+    TEXT.contains(&first)
+}
+
+/// `VirtualQuery` based writability check for the exact window we are about to
+/// touch.
+fn is_writable(address: usize, len: usize) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
+        VirtualQuery,
+    };
+    unsafe {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let written = VirtualQuery(
+            Some(address as *const c_void),
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        if written == 0 || info.State != MEM_COMMIT {
+            return false;
+        }
+        let protect = info.Protect;
+        let blocked = (protect & PAGE_GUARD).0 != 0;
+        let writable = (protect & PAGE_READWRITE).0 != 0
+            || (protect & PAGE_EXECUTE_READWRITE).0 != 0
+            || (protect & PAGE_WRITECOPY).0 != 0;
+        // The window must fit inside this region.
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        writable && !blocked && address.saturating_add(len) <= region_end
     }
 }
 
