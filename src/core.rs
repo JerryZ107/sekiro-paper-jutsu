@@ -63,9 +63,9 @@ pub struct Mod {
     flow: Flow,
     combat_art: CombatArtState,
     disable_block: bool,
-    /// Master switch for the deflect-realign (pre-turn W) behavior. Sourced
-    /// only from the cfg file (`防御回正` / `deflect realign`). Default on.
-    preturn_enabled: bool,
+    /// Which situations realign the facing. Sourced only from the cfg file; see
+    /// [`RealignCfg`]. All four default to on.
+    realign: RealignCfg,
     /// Synthetic W owned by the pre-turn experiment. While `remaining` is
     /// nonzero, combo direction detection ignores this W.
     pretend_w_down: bool,
@@ -124,7 +124,7 @@ impl Mod {
             prev_crouch_action: false,
             prosthetic: ProstheticState::new(),
             disable_block: false,
-            preturn_enabled: preturn_enabled_from_text(&cfg_text),
+            realign: realign_cfg_from_text(&cfg_text),
             pretend_w_down: false,
             pretend_w_remaining: 0,
             pretend_w_release_after_frame: false,
@@ -358,10 +358,10 @@ impl Mod {
         let blocked_just_now = self.action_frame.pressed(ArtToken::Block);
         let used_tool_just_now = self.action_frame.use_prosthetic_pressed();
 
-        // Only guard presses start the experimental pre-turn. Attack, arts and
-        // prosthetic paths are deliberately left untouched.
+        // Guard presses keep the old synthetic-W fallback alive for the case
+        // where the camera hook could not be installed.
         let mut preturn_reason: Option<&'static str> = None;
-        if blocked_just_now && self.preturn_enabled {
+        if blocked_just_now && self.realign.guard {
             preturn_reason = Some("block_press");
         }
 
@@ -716,21 +716,26 @@ impl Mod {
         // the real (uninjected) W state.
         let stick_active = stick.is_some_and(|(x, y)| x.abs() > 0.15 || y.abs() > 0.15);
         let moving = w_down || a_down || s_down || d_down || stick_active;
-        // One rule: any direction input cancels the realign, everything else
-        // keeps the character facing the camera's forward direction. Forcing the
-        // yaw while the character can travel redirects the travel itself (the
-        // movement direction is derived from the facing), which is what turned
-        // A/S/D into "walk forward" when the write was unconditional.
-        if self.preturn_enabled && crate::features::facing_probe::can_realign() {
-            if moving {
-                // A direction key always wins, including mid-cast: while a
-                // charged prosthetic or a combat art is releasing, the player
-                // steering must not be overridden by the realign.
-                crate::features::facing_probe::cancel_hold();
+        // One switch per situation, all default on. A direction key always wins:
+        // the travel direction is derived from the facing, so forcing the yaw
+        // while walking would turn A/S/D into "walk forward".
+        let realign = self.realign;
+        let sprinting = self.action_frame.held(ArtToken::Sprint);
+        let wanted = !moving
+            && if attacking || using_tool {
+                realign.action
+            } else if blocking {
+                realign.guard
+            } else if sprinting {
+                realign.sprint
             } else {
-                // Idle, guarding, attacking, casting, sprinting on the spot: all
-                // keep the character aimed at the camera.
+                realign.idle
+            };
+        if crate::features::facing_probe::can_realign() {
+            if wanted {
                 crate::features::facing_probe::hold_for(IDLE_HOLD_TICKS);
+            } else {
+                crate::features::facing_probe::cancel_hold();
             }
         } else if let Some(reason) = preturn_reason {
             // Camera pointer not captured yet (first seconds, or an unsupported
@@ -825,20 +830,48 @@ fn filter_config_by_availability(config: &mut Config) {
     filter_config_by_availability_with(config, is_uid_available);
 }
 
-fn preturn_enabled_from_text(text: &str) -> bool {
-    let mut enabled = true;
+/// Which situations realign the facing to the camera's forward direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RealignCfg {
+    /// Blocking / deflecting.
+    pub guard: bool,
+    /// Sprint key held without a direction.
+    pub sprint: bool,
+    /// Standing still.
+    pub idle: bool,
+    /// Attacking, casting a combat art or using a prosthetic.
+    pub action: bool,
+}
+
+impl Default for RealignCfg {
+    fn default() -> Self {
+        Self {
+            guard: true,
+            sprint: true,
+            idle: true,
+            action: true,
+        }
+    }
+}
+
+fn realign_cfg_from_text(text: &str) -> RealignCfg {
+    let mut cfg = RealignCfg::default();
     for line in text.lines() {
         let Some((key, value)) = split_cfg_key_value(line) else {
             continue;
         };
+        let enabled = parse_cfg_bool(value);
         match key.trim().to_ascii_lowercase().as_str() {
             "防御回正" | "防御朝向回正" | "deflect realign" | "deflect realign enabled" | "pre-turn w" => {
-                enabled = parse_cfg_bool(value);
+                cfg.guard = enabled;
             }
+            "冲刺回正" | "sprint realign" | "sprint realign enabled" => cfg.sprint = enabled,
+            "站立回正" | "idle realign" | "standing realign" => cfg.idle = enabled,
+            "攻击回正" | "action realign" | "attack realign" => cfg.action = enabled,
             _ => {}
         }
     }
-    enabled
+    cfg
 }
 
 fn split_cfg_key_value(line: &str) -> Option<(&str, &str)> {
@@ -946,11 +979,19 @@ mod availability_tests {
     }
 
     #[test]
-    fn deflect_realign_defaults_on_and_parses_cfg_offs() {
-        assert!(preturn_enabled_from_text(""));
-        assert!(preturn_enabled_from_text("deflect realign: on"));
-        assert!(!preturn_enabled_from_text("deflect realign: off"));
-        assert!(preturn_enabled_from_text(include_str!("../res/battle_instinct.cfg")));
-        assert!(preturn_enabled_from_text(include_str!("../res/battle_instinct_zh.cfg")));
+    fn realign_switches_default_on_and_parse_cfg_offs() {
+        let cfg = realign_cfg_from_text("");
+        assert!(cfg.guard && cfg.sprint && cfg.idle && cfg.action);
+
+        let cfg = realign_cfg_from_text("deflect realign: off\n冲刺回正: 关\n站立回正：关");
+        assert!(!cfg.guard, "deflect realign: off must disable the guard realign");
+        assert!(!cfg.sprint, "冲刺回正: 关 must disable the sprint realign");
+        assert!(!cfg.idle, "站立回正：关 must disable the idle realign");
+        assert!(cfg.action, "untouched switches keep their default");
+
+        let cfg = realign_cfg_from_text(include_str!("../res/battle_instinct.cfg"));
+        assert!(cfg.guard && cfg.sprint && cfg.action);
+        let cfg = realign_cfg_from_text(include_str!("../res/battle_instinct_zh.cfg"));
+        assert!(cfg.guard);
     }
 }

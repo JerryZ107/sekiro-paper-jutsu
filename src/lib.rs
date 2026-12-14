@@ -431,13 +431,7 @@ fn modify(path: &Path) {
         if facing_dump {
             features::facing_probe::request_dump();
         }
-        features::facing_probe::enable_move_log(facing_dump);
-        let facing_steer = marker("facing_steer.enable");
-        features::facing_probe::enable_steer(facing_steer);
-        if facing_steer {
-            load_console::print_line("  ✚ 转向模式：喂移动向量（steer）");
-        }
-        features::facing_probe::enable_manip_log(marker("facing_manip.enable"));
+        features::facing_probe::enable_anim_log(marker("facing_anim.enable"));
 
         if STATE.set(state).is_err() {
             log::error!("Failed to set STATE");
