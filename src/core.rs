@@ -37,9 +37,9 @@ const PRETURN_W_FRAMES: u16 = 3;
 /// input. Re-armed every tick, so two ticks keep it on continuously.
 const IDLE_HOLD_TICKS: u8 = 2;
 /// After any direction input, realign stays cancelled for this many frames
-/// (~1 s at 60 fps) so stopping does not snap the character around. Pressing
+/// (~0.75 s at 60 fps) so stopping does not snap the character around. Pressing
 /// guard with the guard switch on overrides the cooldown.
-const MOVE_REALIGN_COOLDOWN: u16 = 60;
+const MOVE_REALIGN_COOLDOWN: u16 = 45;
 /// Block frames to inject when starting a combo-fired combat art.
 /// Extra settle frames after swapping combat-art slot before mod injects B+A.
 /// After tool lock expires, wait ~1.4s before returning to bare-`t` default.
