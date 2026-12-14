@@ -417,15 +417,19 @@ fn modify(path: &Path) {
         };
         let facing_logging = marker("facing_probe.enable");
         let facing_hold = marker("facing_hold.enable");
+        let facing_dump = marker("facing_dump.enable");
         load_console::print_line("安装朝向钩子…");
         match features::facing_probe::install(facing_logging, facing_hold) {
             Ok(()) => load_console::print_line(&format!(
-                "  ✔ 朝向钩子已安装（日志={facing_logging}, 持续写入={facing_hold}）"
+                "  ✔ 朝向钩子已安装（日志={facing_logging}, 持续写入={facing_hold}, 结构转储={facing_dump}）"
             )),
             Err(error) => {
                 log::error!("facing hook install failed: {error:#}");
                 load_console::print_line(&format!("  ✗ 朝向钩子安装失败，回正退回 3 帧 W: {error:#}"));
             }
+        }
+        if facing_dump {
+            features::facing_probe::request_dump();
         }
 
         if STATE.set(state).is_err() {

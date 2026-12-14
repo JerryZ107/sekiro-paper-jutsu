@@ -42,6 +42,7 @@ static CAMERA: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOLD_ENABLED: AtomicBool = AtomicBool::new(false);
+static DUMP_PENDING: AtomicBool = AtomicBool::new(false);
 static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_WRITTEN: AtomicU32 = AtomicU32::new(0);
@@ -88,6 +89,12 @@ pub fn can_realign() -> bool {
     ENABLED.load(Ordering::Acquire) && CAMERA.load(Ordering::Acquire) != 0
 }
 
+/// Ask for a one-shot structural dump (ChrCtrl candidate, module bag, physics)
+/// on the next tick where the player exists. Enabled by `facing_dump.enable`.
+pub fn request_dump() {
+    DUMP_PENDING.store(true, Ordering::Release);
+}
+
 /// Keep the forced facing alive for at least `ticks` more ticks, and write it
 /// right away so the action's first frame is already aligned.
 pub fn hold_for(ticks: u8) {
@@ -125,6 +132,9 @@ pub fn tick() {
         realign_step();
     } else if HOLD_ENABLED.load(Ordering::Acquire) {
         hold_step();
+    }
+    if DUMP_PENDING.load(Ordering::Acquire) {
+        dump_once();
     }
     if !LOG_ENABLED.load(Ordering::Acquire) {
         return;
@@ -204,6 +214,48 @@ fn write_facing(reason: &str) {
         previous.to_degrees(),
         camera_yaw.to_degrees(),
     );
+}
+
+/// One-shot structural dump used while mapping the ChrCtrl vtable.
+///
+/// `ChrIns + 0x50` is documented by the modding community as ChrCtrl, but the
+/// static search could not confirm which class that is: the constructor zeroes
+/// the slot and the object is attached later. Dumping the live object, its
+/// vtable and the module bag lets the offline analysis name the class and pick
+/// the "turn toward target" virtual out of the table.
+fn dump_once() {
+    let Some(player) = game::player_ins() else {
+        return; // no player yet, keep the request pending
+    };
+    DUMP_PENDING.store(false, Ordering::Release);
+    log::warn!("FACING_DUMP player={player:p}");
+
+    let bag = unsafe { *(player.add(game::PLAYER_MODULE_REGISTRY_OFFSET) as *const usize) };
+    log::warn!("FACING_DUMP bag={bag:#x}");
+    if bag != 0 {
+        for i in 0..20 {
+            let slot = unsafe { *((bag as *const usize).add(i)) };
+            log::warn!("FACING_DUMP bag[{i:#04x}]={slot:#x}");
+        }
+    }
+
+    let obj = unsafe { *(player.add(0x50) as *const usize) };
+    log::warn!("FACING_DUMP chr+0x50={obj:#x}");
+    if obj != 0 {
+        let vtable = unsafe { *(obj as *const usize) };
+        log::warn!("FACING_DUMP chr+0x50.vt={vtable:#x}");
+        if vtable != 0 {
+            for i in 0..34 {
+                let entry = unsafe { *((vtable as *const usize).add(i)) };
+                log::warn!("FACING_DUMP vt[{:#04x}]={entry:#x}", i * 8);
+            }
+        }
+    }
+
+    if let Some(physics) = game::player_physics(player) {
+        let rotation = unsafe { read_f32x4(physics as usize + game::PHYSICS_ROTATION_OFFSET) };
+        log::warn!("FACING_DUMP phys={physics:p} rot={rotation:?}");
+    }
 }
 
 /// Hold mode: force the camera-forward facing on every tick and report how much
