@@ -1,0 +1,28 @@
+-- Battle Instinct: two one-frame duration channels mark a matched combo.
+-- Only the ground-step validator checks them. Keep the normal step gates.
+function _BI_SidestepRequested()
+    return env(1108, 22) > 0 and (env(1108, 23) > 0 or env(1108, 24) > 0)
+end
+
+function _BI_CanSidestep(state)
+    if not _BI_SidestepRequested() then
+        return false
+    end
+    local kind = GetStateType(state)
+    return kind == STATE_TYPE_STANDBY or kind == STATE_TYPE_STANDBY_GUARD
+        or env(1105) == TRUE or env(2000) == TRUE
+        or env(3036, SP_EF_REF_TAE_ENABLE_PRESS_STEP) == TRUE
+end
+
+function _BI_FireSidestep()
+    g_enableTransitSprint = TRUE
+    if env(1118) == TRUE then
+        act(2019)
+    end
+    if env(1108, 24) > 0 then
+        SetVariable("Selector_GroundJumpType", 7)
+    else
+        SetVariable("Selector_GroundJumpType", 6)
+    end
+    FireEvent("W_GroundStep")
+end

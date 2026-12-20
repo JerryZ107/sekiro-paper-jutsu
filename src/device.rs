@@ -28,18 +28,10 @@ fn is_key_async_down(keycode: u16) -> bool {
 }
 
 static PHYSICAL_W_DOWN: AtomicBool = AtomicBool::new(false);
-static PHYSICAL_W_READY: AtomicBool = AtomicBool::new(false);
 static INSTALL_W_TRACKER: Once = Once::new();
 
-/// True when the low-level keyboard hook has been installed. Until then the
-/// caller should fall back to `GetKeyState`.
-pub fn physical_w_ready() -> bool {
-    PHYSICAL_W_READY.load(Ordering::Acquire)
-}
-
-/// Physical W state, excluding synthetic `keybd_event` input. The combo
-/// direction buffer must use this so a pre-turn injection is never mistaken
-/// for a player direction input.
+/// W state excluding synthetic input, used during pre-turn only. Defaults
+/// to false if the hook hasn't started or couldn't be installed.
 pub fn is_physical_w_down() -> bool {
     PHYSICAL_W_DOWN.load(Ordering::Acquire)
 }
@@ -68,7 +60,6 @@ pub fn install_physical_w_tracker() {
             .spawn(|| unsafe {
                 match SetWindowsHookExW(WH_KEYBOARD_LL, Some(physical_key_hook), None, 0) {
                     Ok(_hook) => {
-                        PHYSICAL_W_READY.store(true, Ordering::Release);
                         let mut msg = MSG::default();
                         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                             let _ = TranslateMessage(&msg);

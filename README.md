@@ -14,7 +14,9 @@
 
 流派招式现可自由设置键位。在「技能 → 流派招式」中选中对应技能，按 `F` 即可进入设置页面。
 
-键位保存在游戏根目录的 `battle_instinct_keybinds.json`。发布包自带一份默认键位；**如果自己改过键位，解压更新时不要覆盖这个文件**。键位编辑器里可以新建/重命名/删除/应用多个键位存档，每个存档是游戏根目录下的一份 `battle_instinct_keybinds*.json`，由 `battle_instinct_keybinds.current` 指针决定当前用哪份；若 JSON 不存在，MOD 会新建一个空 JSON。`battle_instinct.cfg` 只保留名称与参数，不读取搓招键位。
+**苇名流·左侧身** 和 **苇名流·右侧身** 在新旧存档中均可用，不占流派槽。按 `Esc` 打开暂停菜单后，按 `F6` 设置左侧身，按 `F7` 设置右侧身。两侧分别设置双键或三键组合并保存，例如左方向＋防御、右方向＋防御。首次使用需自行绑定。锁定时朝向目标，未锁定时按当前朝向侧身。要保留普通垫步，请避开「左或右方向＋垫步」组合。
+
+键位保存在游戏根目录的 `battle_instinct_keybinds.json`。发布包不含个人键位。**如果自己改过键位，解压更新时不要覆盖这个文件**。键位编辑器里可以新建/重命名/删除/应用多个键位存档，每个存档是游戏根目录下的一份 `battle_instinct_keybinds*.json`，由 `battle_instinct_keybinds.current` 指针决定当前用哪份；若 JSON 不存在，MOD 会新建一个空 JSON。`battle_instinct.cfg` 只保留名称与参数，不读取搓招键位。
 
 ![流派招式键位设置](moves.jpg)
 
@@ -109,14 +111,14 @@
 
 ### 安装
 
-1. 下载压缩包后，请保持目录结构不变，解压到 `sekiro.exe` 所在目录。
-2. 若该目录中已存在其他 MOD 的 `dinput8.dll`，请将其改名为 `dinput8_modengine.dll`；本 MOD 会将其合并加载。
+1. 完全退出游戏，将完整版压缩包内的文件一起复制到 `sekiro.exe` 旁。保留个人配置。如有其他加载器，先核对同名 DLL 的用途。
+2. 正常启动游戏即可，保留 `AshinaStep.exe`，无需手动运行。搓招模组优先加载 ModEngine，随后在后台检查动作文件，先备份再追加侧身。文件没变时跳过。遇到不支持的格式或编号冲突会停止追加，详见[安装及回退说明](tools/ashina_step/install-zh.txt)。
+3. 完整包附带基于复兴的纸人参数包 mods/param/gameparam/gameparam.parambnd.dcx。已有同名文件时请跳过该文件，避免覆盖其他模组的参数。纸人术按配置修改现有参数中的纸人字段。若要保留原规则，请在首次启动前将 `battle_instinct.cfg` 中的「纸人上限功能」设为「关」。
 
 ## 三、感谢
 
 - **[dec32](https://github.com/dec32)**：[Battle Instinct](https://github.com/dec32/sekiro-battle-instinct) 原作者——本 MOD 基于其代码与架构
 - **[Katalash](https://github.com/katalash)**：[ModEngine](https://github.com/katalash/ModEngine) 原作者——发行包内附带其 DLL 与配置
-- 参数包来自本机安装的 **Sekiro: Resurrection**，仅作为纸人漂流 param 覆盖文件随包提供
 - [Tmsrise](https://github.com/tmsrise)：[Sekiro Weapon Wheel](https://www.nexusmods.com/sekiro/mods/1058)
 - [ReaperAnon](https://github.com/ReaperAnon)：[Sekiro Hotkey System](https://www.nexusmods.com/sekiro/mods/1648)
 - [Yuzheng Wu](https://github.com/Persona-woo)：原版输入手感测试与改进

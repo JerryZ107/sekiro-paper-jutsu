@@ -1,0 +1,17 @@
+纸人术 · 自动追加左右侧身
+
+完整包
+完全退出游戏，把本包内的文件一起复制到 sekiro.exe 所在目录，正常启动游戏即可。不用双击 AshinaStep.exe，请保留它和 dinput8_modengine.dll。按 Esc 后用 F6 设置苇名流·左侧身，用 F7 设置苇名流·右侧身。原有搓招 JSON 会继续生效。
+
+安装前请备份同名文件。已有自定义 modengine.ini 或 battle_instinct.cfg 时请保留自己的配置。使用其他加载器时先确认 DLL 如何共存，勿覆盖未知的 dinput8.dll 或 version.dll。
+
+启动时优先加载 ModEngine，随后在后台检查角色动作包和脚本，备份并追加侧身。如果首次追加时游戏已缓存旧文件，退出游戏再启动一次即可。之后文件没有变化就跳过。替换动作模组后，下一次启动会重新检查。无法识别的脚本、行为图或招式编号冲突会停止追加，详情见 battle_instinct_step.log 和 battle_instinct.log。多层加载器不会自动合并。
+
+完整包附带基于复兴的纸人参数包 mods/param/gameparam/gameparam.parambnd.dcx。已有同名文件时请跳过该文件，避免覆盖其他模组的参数。侧身不修改参数。纸人术的 version.dll 会按配置修改现有参数包中的纸人字段。如需保留原纸人规则，请在首次启动前把 battle_instinct.cfg 内的「纸人上限功能」设为「关」。
+
+手动工具包
+如果压缩包里只有 AshinaStep.exe 和本说明，需要已有的搓招模组。旧版 DLL 不会自动追加，完全退出游戏后可双击工具。自定义路径可用以下命令。
+AshinaStep.exe --check "游戏目录" "实际模组目录"
+AshinaStep.exe --apply "游戏目录" "实际模组目录"
+
+回退前请退出游戏并移出 AshinaStep.exe。查看游戏根目录 BI-step-backup 下对应备份的 target.txt 和 new-files.txt，恢复原文件，仅移除此次新增且之后未改过的文件。

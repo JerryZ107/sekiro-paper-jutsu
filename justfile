@@ -16,13 +16,13 @@ bat:
 dist:
     cargo build --release --workspace
     mkdir -p "./dist/zh/mods/param/gameparam" "./dist/en/mods/param/gameparam"
+    powershell -NoProfile -File ./tools/ashina_step/package.ps1
     cp "./target/release/sekiro_battle_instinct.dll" "./dist/zh/dinput8.dll"
     cp "./target/release/sekiro_battle_instinct.dll" "./dist/en/dinput8.dll"
     cp "./target/release/version.dll" "./dist/zh/version.dll"
     cp "./target/release/version.dll" "./dist/en/version.dll"
     cp -f "./res/battle_instinct_zh.cfg" "./dist/zh/battle_instinct.cfg"
     cp -f "./res/battle_instinct.cfg" "./dist/en/battle_instinct.cfg"
-    rm -f "./dist/zh/battle_instinct_keybinds.json" "./dist/en/battle_instinct_keybinds.json"
     cp -f "./tools/auto_alt_tab.ps1" "./dist/zh/auto_alt_tab.ps1"
     cp -f "./tools/auto_alt_tab.ps1" "./dist/en/auto_alt_tab.ps1"
     cp -f "./third_party/modengine/dinput8_modengine.dll" "./dist/zh/dinput8_modengine.dll"
@@ -35,13 +35,7 @@ dist:
 
 # 打两个发布 zip。
 pack: dist
-    rm -rf "./tmp"
-    mkdir -p "./tmp/zh" "./tmp/en"
-    cp -r "./dist/zh/." "./tmp/zh/"
-    cp -r "./dist/en/." "./tmp/en/"
-    powershell -NoProfile -Command "Compress-Archive -Path './tmp/zh/*' -DestinationPath './battle-instinct_zh.zip' -Force"
-    powershell -NoProfile -Command "Compress-Archive -Path './tmp/en/*' -DestinationPath './battle-instinct_en.zip' -Force"
-    rm -rf "./tmp"
+    powershell -NoProfile -File ./tools/ashina_step/package.ps1 -Pack
 
 release:
     just pack

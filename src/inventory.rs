@@ -1,34 +1,12 @@
-//! Cached, single-pass inventory scanner.
-//!
-//! The upstream projects solve this in two complementary ways:
-//!
-//! * dec32/sekiro-battle-instinct keeps the game pointer chain and the native
-//!   item lookup in one `game.rs`, and only calls the game when a value is
-//!   actually needed.
-//! * kargoshakar/SekiroImGuiCustom resolves and validates addresses once during
-//!   worker-thread initialisation, caches the resulting pointers, and updates
-//!   them only on explicit state edges (e.g. loading-screen transitions).
-//!
-//! This module applies both ideas to the fork's inventory needs. One pass over
-//! the inventory collects everything the paper guard and emblem-cap fix need:
-//!
-//! * learned "paper-doll cap" skill rows;
-//! * normal/temporary paper-doll rows and quantities.
-//!
-//! Scans are cached and invalidated by inventory base changes or pause-menu
-//! closes. The damage path never trusts the cached quantities: it reads the
-//! cached row offsets against live memory (`live_stock`) and rescans if the row
-//! layout moved, so a rebuilt inventory (save load, respawn, area change)
-//! cannot be answered with the previous inventory's paper count.
+//! Paper rows live only for one operation. The cap feature separately tracks
+//! when to rescan its skills. No inventory pointer is retained for writing.
 
-use std::{
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-    },
-};
+use std::sync::Mutex;
 
-use crate::{game, memory, menu_probe};
+use crate::{game, memory};
+
+// Serialize the mod's grant and spend operations, including their fresh scans.
+static PAPER_WRITE: Mutex<()> = Mutex::new(());
 
 pub const ENTRY_SIZE: usize = 16;
 pub const SCAN_LEN: usize = 0x2000;
@@ -42,17 +20,15 @@ pub const TEMP_EMBLEM_GOODS_ID: u32 = 1001;
 /// ("形代所持上限+1A" ... "+1E"). Learning one adds the row to the inventory.
 pub const CAP_SKILL_ITEM_IDS: [u32; 5] = [650000, 650100, 650200, 650300, 650400];
 
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InventorySnapshot {
-    /// Monotonic id assigned by the cache when this scan was produced.
-    pub scan_id: u64,
     pub base: usize,
+    pub scan_len: usize,
     pub cap_skills: [bool; 5],
     pub temp: u16,
     pub normal: u16,
-    pub temp_offsets: [usize; MAX_EMBLEM_ROWS],
-    pub normal_offsets: [usize; MAX_EMBLEM_ROWS],
+    pub temp_rows: [(usize, u16); MAX_EMBLEM_ROWS],
+    pub normal_rows: [(usize, u16); MAX_EMBLEM_ROWS],
     pub temp_count: u8,
     pub normal_count: u8,
     pub overflow: bool,
@@ -67,23 +43,6 @@ impl InventorySnapshot {
         self.temp.saturating_add(self.normal)
     }
 }
-
-struct CachedInventory {
-    snapshot: InventorySnapshot,
-    menu_generation: u64,
-}
-
-static CACHE: Mutex<Option<CachedInventory>> = Mutex::new(None);
-static NEXT_SCAN_ID: AtomicU64 = AtomicU64::new(1);
-
-// Lock-free mirrors of the snapshot fields needed by the per-frame emblem
-// consumer. `CACHE` remains the source of truth for paper spending, but the
-// common `Emblem::tick` path never needs to take that mutex.
-static CACHE_READY: AtomicBool = AtomicBool::new(false);
-static CACHED_BASE: AtomicUsize = AtomicUsize::new(0);
-static CACHED_MENU_GENERATION: AtomicU64 = AtomicU64::new(0);
-static CACHED_SCAN_ID: AtomicU64 = AtomicU64::new(0);
-static CAP_SKILL_MASK: AtomicU32 = AtomicU32::new(0);
 
 /// Scan the inventory rows once and return a snapshot. `base` is
 /// `InventoryData + 0x10`, exactly the address the old separate scanners used.
@@ -102,6 +61,7 @@ pub fn scan(base: usize) -> Option<InventorySnapshot> {
 fn scan_at(base: usize, bytes: &[u8]) -> InventorySnapshot {
     let mut snapshot = InventorySnapshot {
         base,
+        scan_len: bytes.len(),
         valid: true,
         ..InventorySnapshot::default()
     };
@@ -119,7 +79,7 @@ fn scan_at(base: usize, bytes: &[u8]) -> InventorySnapshot {
                 snapshot.temp = snapshot.temp.saturating_add(quantity);
                 let index = snapshot.temp_count as usize;
                 if index < MAX_EMBLEM_ROWS {
-                    snapshot.temp_offsets[index] = off;
+                    snapshot.temp_rows[index] = (off, quantity);
                     snapshot.temp_count += 1;
                 } else {
                     snapshot.overflow = true;
@@ -129,7 +89,7 @@ fn scan_at(base: usize, bytes: &[u8]) -> InventorySnapshot {
                 snapshot.normal = snapshot.normal.saturating_add(quantity);
                 let index = snapshot.normal_count as usize;
                 if index < MAX_EMBLEM_ROWS {
-                    snapshot.normal_offsets[index] = off;
+                    snapshot.normal_rows[index] = (off, quantity);
                     snapshot.normal_count += 1;
                 } else {
                     snapshot.overflow = true;
@@ -143,107 +103,14 @@ fn scan_at(base: usize, bytes: &[u8]) -> InventorySnapshot {
     snapshot
 }
 
-fn refresh(force: bool) -> Option<InventorySnapshot> {
-    let base = game::inventory_base()?;
-    let menu_generation = menu_probe::menu_close_generation();
-
-    // Fast path: the cached image is current, so no mutex is needed at all.
-    let fast_path = !force
-        && CACHE_READY.load(Ordering::Acquire)
-        && CACHED_BASE.load(Ordering::Acquire) == base
-        && CACHED_MENU_GENERATION.load(Ordering::Acquire) == menu_generation;
-    if fast_path {
-        return None;
-    }
-
-    let mut cache = CACHE.lock().ok()?;
-    let stale = force
-        || cache
-            .as_ref()
-            .is_none_or(|cached| cached.snapshot.base != base || cached.menu_generation != menu_generation);
-
-    if stale {
-        let mut snapshot = scan(base)?;
-        snapshot.scan_id = NEXT_SCAN_ID.fetch_add(1, Ordering::Relaxed);
-        publish_atomics(&snapshot, menu_generation);
-        *cache = Some(CachedInventory {
-            snapshot,
-            menu_generation,
-        });
-    }
-
-    cache.as_ref().map(|cached| cached.snapshot)
-}
-
-fn publish_atomics(snapshot: &InventorySnapshot, menu_generation: u64) {
-    let mut mask = 0u32;
-    for (index, learned) in snapshot.cap_skills.iter().copied().enumerate() {
-        if learned {
-            mask |= 1 << index;
-        }
-    }
-    CACHED_BASE.store(snapshot.base, Ordering::Release);
-    CACHED_MENU_GENERATION.store(menu_generation, Ordering::Release);
-    CACHED_SCAN_ID.store(snapshot.scan_id, Ordering::Release);
-    CAP_SKILL_MASK.store(mask, Ordering::Release);
-    CACHE_READY.store(true, Ordering::Release);
-}
-
-/// True when the cached snapshot no longer matches the live inventory identity
-/// or the pause-menu generation. This is lock-free and safe for per-frame use.
-pub fn cache_invalidated() -> bool {
-    let Some(base) = game::inventory_base() else {
-        return true;
-    };
-    !CACHE_READY.load(Ordering::Acquire)
-        || CACHED_BASE.load(Ordering::Acquire) != base
-        || CACHED_MENU_GENERATION.load(Ordering::Acquire) != menu_probe::menu_close_generation()
-}
-
-/// Event-driven refresh: scans only when an invalidation is visible.
-pub fn refresh_if_needed() {
-    if cache_invalidated() {
-        let _ = refresh(false);
-    }
-}
-
-/// Lock-free image for the emblem-cap consumer: `(scan_id, learned skills)`.
-pub fn emblem_image() -> Option<(u64, [bool; 5])> {
-    if !CACHE_READY.load(Ordering::Acquire) {
-        return None;
-    }
-    let mask = CAP_SKILL_MASK.load(Ordering::Acquire);
-    let mut cap_skills = [false; 5];
-    for (index, slot) in cap_skills.iter_mut().enumerate() {
-        *slot = mask & (1 << index) != 0;
-    }
-    Some((CACHED_SCAN_ID.load(Ordering::Acquire), cap_skills))
-}
-
-/// Paper stock read by scanning the inventory right now.
-///
-/// Deliberately uncached in every dimension: after an idol rest / world reload
-/// the game may rebuild the inventory at the same address with a different row
-/// layout, and a cached row-offset table would then read the wrong (or a stale)
-/// row and report "0 paper dolls". One 8 KiB `ReadProcessMemory` plus a
-/// 512-entry pass costs microseconds, so the damage path pays for a fresh scan
-/// on every hit instead of trusting a layout cache.
-///
-/// `None` means the inventory could not be read (loading screen, no player).
-/// Zero is a valid answer.
+/// Reject a snapshot if the bag changed during the read. A zero count is valid.
 pub fn read_paper_stock() -> Option<InventorySnapshot> {
     let base = game::inventory_base()?;
-    scan(base)
+    let snapshot = scan(base)?;
+    (snapshot.valid && game::inventory_base() == Some(base)).then_some(snapshot)
 }
 
-/// Spend normal paper dolls (goods id 1000) from a snapshot's cached row
-/// offsets and update the snapshot totals. Temporary paper dolls (goods id
-/// 1001) are deliberately left untouched: the paper guard never pays with
-/// them, so they stay available for prosthetic tools.
-///
-/// The caller already decided that a mitigation plan is affordable, so this
-/// function never scans. Row IDs are re-read cheaply before any write, so a
-/// stale layout cannot spend an unrelated item.
+/// Spend from the current scan only. Never charge temporary paper.
 fn spend_normal_from_rows(base: *mut u8, snapshot: &mut InventorySnapshot, cost: u16) -> u16 {
     if cost == 0 || !snapshot.valid {
         return 0;
@@ -253,14 +120,13 @@ fn spend_normal_from_rows(base: *mut u8, snapshot: &mut InventorySnapshot, cost:
     let mut remaining = cost;
     let mut spent = 0u16;
 
-    for &off in &snapshot.normal_offsets[..snapshot.normal_count as usize] {
+    for &(off, _) in &snapshot.normal_rows[..snapshot.normal_count as usize] {
         if remaining == 0 {
             break;
         }
         let item_id = unsafe { memory::read_u32(base, off + 4) } & 0x00ff_ffff;
         if item_id != NORMAL_EMBLEM_GOODS_ID {
-            // The cached row layout is stale. Do not mutate unrelated rows;
-            // the next menu close/base change will trigger a fresh scan.
+            // The item moved during this operation.
             break;
         }
         let quantity = unsafe { memory::read_u16(base, off + 8) };
@@ -269,6 +135,14 @@ fn spend_normal_from_rows(base: *mut u8, snapshot: &mut InventorySnapshot, cost:
         }
         let take = quantity.min(remaining);
         unsafe { memory::write_u16(base as *mut u8, off + 8, quantity - take) };
+        // Check both the identity and the quantity before counting the debit.
+        let mut row = [0u8; 6];
+        if !memory::read_bytes(base as usize + off + 4, &mut row)
+            || u32::from_le_bytes([row[0], row[1], row[2], row[3]]) & 0x00ff_ffff != NORMAL_EMBLEM_GOODS_ID
+            || u16::from_le_bytes([row[4], row[5]]) != quantity - take
+        {
+            break;
+        }
         remaining -= take;
         spent = spent.saturating_add(take);
         snapshot.normal = snapshot.normal.saturating_sub(take);
@@ -277,65 +151,80 @@ fn spend_normal_from_rows(base: *mut u8, snapshot: &mut InventorySnapshot, cost:
     spent
 }
 
-/// Add paper dolls and update the cached snapshot. This mirrors the game's own
-/// item award: the live cap is respected, so a full bar gains nothing. The
-/// amount is computed from the rows as they are right now, not from the cached
-/// total, so a pickup between scans cannot push the count past the cap.
-/// Called from the input thread (deathblow paper), never from the damage hook.
-pub fn add_emblems(gain: u16) -> u16 {
-    if gain == 0 {
-        return 0;
-    }
-    // Rescan unconditionally: a deathblow is rare enough to pay for one scan,
-    // and a rebuilt inventory (save load / respawn) would otherwise make the
-    // cached paper row offsets miss and the grant silently fail.
-    let _ = refresh(true);
-    let Ok(mut cache) = CACHE.lock() else {
-        return 0;
-    };
-    let Some(cached) = cache.as_mut() else {
-        return 0;
-    };
-    let mut snapshot = cached.snapshot;
-    if !snapshot.valid || snapshot.base == 0 {
-        return 0;
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub before: u16,
+    pub after: u16,
+    pub cap: u16,
+}
 
-    let Some(player) = game::player_data() else {
-        return 0;
-    };
+#[derive(Debug, PartialEq, Eq)]
+pub enum GrantError {
+    Unavailable,
+    MissingRow,
+    InvalidCap(u16),
+    LayoutChanged,
+    // A write already happened. Retrying could pay the same reward twice.
+    Unverified,
+}
+
+pub fn add_emblems(gain: u16) -> Result<Grant, GrantError> {
+    let _write = PAPER_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let player = game::player_data().ok_or(GrantError::Unavailable)?;
+    let snapshot = read_paper_stock().ok_or(GrantError::Unavailable)?;
+    if game::player_data() != Some(player) {
+        return Err(GrantError::LayoutChanged);
+    }
     let cap = unsafe { memory::read_u16(player as *const u8, game::PLAYER_EMBLEM_CAP_OFFSET) };
+    grant_from_rows(&snapshot, cap, gain, read_paper_stock)
+}
+
+fn grant_from_rows(
+    snapshot: &InventorySnapshot,
+    cap: u16,
+    gain: u16,
+    readback: impl FnOnce() -> Option<InventorySnapshot>,
+) -> Result<Grant, GrantError> {
+    if !snapshot.valid {
+        return Err(GrantError::Unavailable);
+    }
     if !(5..=999).contains(&cap) {
-        return 0;
+        return Err(GrantError::InvalidCap(cap));
     }
-
+    if snapshot.normal_count == 0 {
+        return Err(GrantError::MissingRow);
+    }
     let base = snapshot.base as *mut u8;
-    let total = live_normal_total(base as *const u8, &snapshot);
-    let add = roomed_gain(total, cap, gain);
+    let before = live_normal_total(base, snapshot).ok_or(GrantError::LayoutChanged)?;
+    let add = roomed_gain(before, cap, gain);
     if add == 0 {
-        return 0;
+        return Ok(Grant {
+            before,
+            after: before,
+            cap,
+        });
     }
-
-    let got = add_normal_row(base, &snapshot, add);
-    if got == 0 {
-        return 0;
+    if add_normal_row(base, snapshot, add) == 0 {
+        return Err(GrantError::LayoutChanged);
     }
-    snapshot.normal = total.saturating_add(got);
-    cached.snapshot = snapshot;
-    got
+    let after = readback()
+        .filter(|s| s.valid && s.base == snapshot.base && s.normal == before + add)
+        .ok_or(GrantError::Unverified)?
+        .normal;
+    Ok(Grant { before, after, cap })
 }
 
 /// Sum the normal-paper rows as they are in memory right now.
-fn live_normal_total(base: *const u8, snapshot: &InventorySnapshot) -> u16 {
+fn live_normal_total(base: *const u8, snapshot: &InventorySnapshot) -> Option<u16> {
     let mut total = 0u16;
-    for &off in &snapshot.normal_offsets[..snapshot.normal_count as usize] {
+    for &(off, _) in &snapshot.normal_rows[..snapshot.normal_count as usize] {
         let item_id = unsafe { memory::read_u32(base, off + 4) } & 0x00ff_ffff;
         if item_id != NORMAL_EMBLEM_GOODS_ID {
-            continue;
+            return None;
         }
         total = total.saturating_add(unsafe { memory::read_u16(base, off + 8) });
     }
-    total
+    Some(total)
 }
 
 /// How many of `gain` fit under `cap` given the current normal total.
@@ -343,10 +232,10 @@ fn roomed_gain(total: u16, cap: u16, gain: u16) -> u16 {
     gain.min(cap.saturating_sub(total))
 }
 
-/// Add to the first cached normal-paper row after re-reading its item id, so a
+/// Add to the first normal-paper row after re-reading its item id, so a
 /// stale layout cannot add paper dolls to an unrelated item.
 fn add_normal_row(base: *mut u8, snapshot: &InventorySnapshot, gain: u16) -> u16 {
-    for &off in &snapshot.normal_offsets[..snapshot.normal_count as usize] {
+    for &(off, _) in &snapshot.normal_rows[..snapshot.normal_count as usize] {
         let item_id = unsafe { memory::read_u32(base as *const u8, off + 4) } & 0x00ff_ffff;
         if item_id != NORMAL_EMBLEM_GOODS_ID {
             continue;
@@ -368,19 +257,11 @@ pub fn spend_emblems(cost: u16) -> u16 {
     if cost == 0 {
         return 0;
     }
-    // Rescan so the write lands in the current inventory layout, even if the
-    // game rebuilt the inventory since the hit was prepared.
-    let _ = refresh(true);
-    let Ok(mut cache) = CACHE.lock() else {
+    let _write = PAPER_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut snapshot) = read_paper_stock() else {
         return 0;
     };
-    let Some(cached) = cache.as_mut() else {
-        return 0;
-    };
-    let mut snapshot = cached.snapshot;
-    let spent = spend_normal_from_rows(snapshot.base as *mut u8, &mut snapshot, cost);
-    cached.snapshot = snapshot;
-    spent
+    spend_normal_from_rows(snapshot.base as *mut u8, &mut snapshot, cost)
 }
 
 #[cfg(test)]
@@ -482,7 +363,7 @@ mod tests {
 
         let snapshot = scan_at(base, &inventory);
         inventory[off + 8..off + 10].copy_from_slice(&12u16.to_le_bytes());
-        assert_eq!(live_normal_total(base as *const u8, &snapshot), 12);
+        assert_eq!(live_normal_total(base as *const u8, &snapshot), Some(12));
     }
 
     #[test]
@@ -517,5 +398,44 @@ mod tests {
         // Corrupt the row after the scan: the id no longer matches.
         inventory[off + 4..off + 8].copy_from_slice(&TEMP_EMBLEM_GOODS_ID.to_le_bytes());
         assert_eq!(add_normal_row(base as *mut u8, &snapshot, 1), 0);
+    }
+
+    #[test]
+    fn rebuild_moves_the_row_and_preserves_temporary_emblems() {
+        let mut bag = vec![0u8; SCAN_LEN];
+        let base = bag.as_mut_ptr() as usize;
+        let missing = scan_at(base, &bag);
+        assert_eq!(grant_from_rows(&missing, 30, 1, || None), Err(GrantError::MissingRow));
+        bag[4..8].copy_from_slice(&NORMAL_EMBLEM_GOODS_ID.to_le_bytes());
+        let old = scan_at(base, &bag);
+        bag[4..8].copy_from_slice(&TEMP_EMBLEM_GOODS_ID.to_le_bytes());
+        bag[8..10].copy_from_slice(&7u16.to_le_bytes());
+        bag[20..24].copy_from_slice(&NORMAL_EMBLEM_GOODS_ID.to_le_bytes());
+        assert_eq!(grant_from_rows(&old, 30, 1, || None), Err(GrantError::LayoutChanged));
+        let fresh = scan_at(base, &bag);
+        let grant = grant_from_rows(&fresh, 30, 1, || scan(base)).unwrap();
+        assert_eq!((grant.before, grant.after), (0, 1));
+        let mut current = scan_at(base, &bag);
+        assert_eq!(spend_normal_from_rows(base as *mut u8, &mut current, 1), 1);
+        let final_stock = scan_at(base, &bag);
+        assert_eq!((final_stock.normal, final_stock.temp), (0, 7));
+    }
+
+    #[test]
+    fn grant_checks_cap_and_reports_unconfirmed_writes() {
+        let mut bag = vec![0u8; SCAN_LEN];
+        let base = bag.as_mut_ptr() as usize;
+        bag[4..8].copy_from_slice(&NORMAL_EMBLEM_GOODS_ID.to_le_bytes());
+        bag[8..10].copy_from_slice(&29u16.to_le_bytes());
+        let snapshot = scan_at(base, &bag);
+        assert_eq!(
+            grant_from_rows(&snapshot, 0, 1, || None),
+            Err(GrantError::InvalidCap(0))
+        );
+        assert_eq!(grant_from_rows(&snapshot, 30, 3, || None), Err(GrantError::Unverified));
+        let full = scan_at(base, &bag);
+        assert_eq!(full.normal, 30);
+        let result = grant_from_rows(&full, 30, 1, || panic!("wrote to full bag")).unwrap();
+        assert_eq!((result.before, result.after), (30, 30));
     }
 }

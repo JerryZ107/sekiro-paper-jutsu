@@ -171,6 +171,13 @@ impl UiPainter {
             false,
         );
 
+        let label = if editor.switch_target() == crate::config::ASHINA_RIGHT_SIDESTEP {
+            i18n::pick("苇名流·右侧身  F7", "Right Sidestep  F7")
+        } else {
+            i18n::pick("苇名流·左侧身  F6", "Left Sidestep  F6")
+        };
+        small_button(hdc, l.switch_art, label, scale.min(110), PANEL_2, GOLD_BRIGHT);
+
         fill(hdc, l.mode, PANEL);
         frame(hdc, l.mode, GOLD, 1);
         text(

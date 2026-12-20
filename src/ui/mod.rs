@@ -17,7 +17,7 @@ use anyhow::{Result, anyhow};
 use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::{
-        Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE, VK_F, VK_RETURN},
+        Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE, VK_F, VK_F6, VK_F7, VK_RETURN},
         WindowsAndMessaging::GetClientRect,
     },
 };
@@ -118,12 +118,31 @@ fn current_row_is_bind_target() -> bool {
     game_menu::current_selection().is_some_and(|selection| bindings::category_for_uid(selection.uid).is_some())
 }
 
+// Innate arts have no inventory row, so each shortcut selects its own UID.
+fn sidestep_uid(vk: u32) -> Option<u32> {
+    if vk == VK_F6.0 as u32 {
+        Some(crate::config::ASHINA_SIDESTEP)
+    } else if vk == VK_F7.0 as u32 {
+        Some(crate::config::ASHINA_RIGHT_SIDESTEP)
+    } else {
+        None
+    }
+}
+
 /// Called from the game's WndProc. Returns true if the message was consumed.
 pub(crate) fn on_key(hwnd: HWND, vk: u32) -> bool {
+    let sidestep = sidestep_uid(vk);
     if overlay_open() {
         {
             let mut state = lock_state();
             if let Some(editor) = state.editor.as_mut() {
+                if let Some(target) = sidestep {
+                    if editor.uid != target {
+                        editor.switch_art(target);
+                        paint_worker::request_repaint();
+                    }
+                    return true;
+                }
                 if editor.profile_name_is_active() {
                     let handled = if vk == VK_BACK.0 as u32 {
                         editor.backspace_profile_name();
@@ -187,8 +206,8 @@ pub(crate) fn on_key(hwnd: HWND, vk: u32) -> bool {
     }
 
     let menu_open = menu_probe::menu_open_cached() || menu_probe::menu_open();
-    if vk == VK_F.0 as u32 && menu_open && current_row_is_bind_target() {
-        if let Err(error) = open_overlay(hwnd) {
+    if menu_open && (sidestep.is_some() || (vk == VK_F.0 as u32 && current_row_is_bind_target())) {
+        if let Err(error) = open_overlay(hwnd, sidestep) {
             log::warn!("ui: cannot open key config: {error:#}");
         }
         return true;
@@ -272,7 +291,7 @@ pub(crate) fn on_mouse_click(_hwnd: HWND) {
     handle_click(&mut state, local_x, local_y, panel_w, panel_h);
 }
 
-fn open_overlay(hwnd: HWND) -> Result<()> {
+fn open_overlay(hwnd: HWND, sidestep: Option<u32>) -> Result<()> {
     let cfg_path = {
         let state = lock_state();
         if state.editor.is_some() {
@@ -281,7 +300,7 @@ fn open_overlay(hwnd: HWND) -> Result<()> {
         state.cfg_path.clone()
     };
 
-    let Some(editor) = open_editor(&cfg_path)? else {
+    let Some(editor) = open_editor(&cfg_path, sidestep)? else {
         log::debug!("ui: F ignored; current menu row is not a keybind target");
         return Ok(());
     };
@@ -330,8 +349,11 @@ fn open_overlay(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-fn open_editor(cfg_path: &std::path::Path) -> Result<Option<Editor>> {
+fn open_editor(cfg_path: &std::path::Path, sidestep: Option<u32>) -> Result<Option<Editor>> {
     let snapshot = BindingSnapshot::load(cfg_path)?;
+    if let Some(uid) = sidestep {
+        return Ok(Editor::new(uid, snapshot));
+    }
     let Some(selection) = game_menu::current_selection() else {
         return Ok(None);
     };
@@ -423,6 +445,11 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
         return ClickAction::None;
     }
     if editor.modal.is_some() {
+        return ClickAction::None;
+    }
+
+    if l.switch_art.contains(x, y) {
+        editor.switch_art(editor.switch_target());
         return ClickAction::None;
     }
 
@@ -938,6 +965,59 @@ mod tests {
             client_height: 900,
         };
         (state, dir)
+    }
+
+    #[test]
+    fn sidestep_button_preserves_edits_and_switches_between_sides() {
+        let (state, dir) = conflict_state();
+        let mut editor = state.editor.unwrap();
+        editor.menu_uid = editor.uid;
+        let original = editor.all_keys();
+        let click = |e: &mut Editor| {
+            let l = layout(e, 560, 900);
+            let button = l.switch_art;
+            assert!(l.title.r < button.l && l.category.r < button.l && button.b < l.mode.t);
+            click_action(e, 560, 900, button.l + 1, button.t + 1);
+        };
+        click(&mut editor);
+        assert!(editor.modal.is_some());
+        assert_eq!(editor.all_keys(), original);
+        assert_eq!(editor.uid, 5200);
+
+        let mut editor = Editor::new(7100, editor.snapshot).unwrap();
+        editor.menu_uid = 7100;
+        click(&mut editor);
+        assert_eq!(editor.uid, crate::config::ASHINA_SIDESTEP);
+        click(&mut editor);
+        assert_eq!(editor.uid, crate::config::ASHINA_RIGHT_SIDESTEP);
+        assert!(!editor.name.starts_with("UID "));
+        click(&mut editor);
+        assert_eq!(editor.uid, crate::config::ASHINA_SIDESTEP);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sidestep_editor_needs_no_game_selection_or_new_cfg() {
+        let (state, dir) = conflict_state();
+        assert_eq!(sidestep_uid(VK_F.0 as u32), None);
+        let open = |key| open_editor(&state.cfg_path, sidestep_uid(key)).unwrap().unwrap();
+        let mut editor = open(VK_F6.0 as u32);
+        assert_eq!(editor.uid, crate::config::ASHINA_SIDESTEP);
+        assert!(!editor.name.starts_with("UID "));
+        editor.click_key(KeyToken::Left);
+        editor.click_key(KeyToken::Interact);
+        bindings::save_ui_schemes(&state.cfg_path, &editor.snapshot, editor.uid, editor.all_keys(), None).unwrap();
+        let mut right = open(VK_F7.0 as u32);
+        assert_eq!(right.uid, crate::config::ASHINA_RIGHT_SIDESTEP);
+        right.click_key(KeyToken::Right);
+        right.click_key(KeyToken::Attack);
+        bindings::save_ui_schemes(&state.cfg_path, &right.snapshot, right.uid, right.all_keys(), None).unwrap();
+        let saved = open(VK_F6.0 as u32);
+        assert_eq!(saved.selected_keys(), vec![KeyToken::Left, KeyToken::Interact]);
+        let saved = open(VK_F7.0 as u32);
+        assert_eq!(saved.selected_keys(), vec![KeyToken::Right, KeyToken::Attack]);
+        assert_eq!(saved.snapshot.entries_for_uid(7100).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

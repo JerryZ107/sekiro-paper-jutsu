@@ -19,8 +19,7 @@
 //  the user never has to wait for the probe.
 //
 //  Paper-doll granting itself is deferred to `tick()` on the input thread: the
-//  damage hook only raises a flag, so the inventory mutex is never taken from
-//  inside the game's damage code.
+//  damage hook only queues the reward. It never writes the inventory.
 //
 //----------------------------------------------------------------------------
 
@@ -28,7 +27,7 @@ use std::{
     ffi::c_void,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -58,7 +57,22 @@ const DEFAULT_THRESHOLD: i32 = 10_000;
 const DEDUP_WINDOW_MS: u64 = 500;
 
 static INSTANCE: OnceLock<DeathblowPaper> = OnceLock::new();
-static PENDING: AtomicU32 = AtomicU32::new(0);
+// Each reward expires independently. Never retain an inventory address.
+const GRANT_WINDOW_MS: u64 = 500;
+static PENDING: Mutex<Vec<PendingGrant>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Copy, Debug)]
+struct PendingGrant {
+    player: u64,
+    since: u64,
+}
+
+impl PendingGrant {
+    fn current(&self, player: u64, now: u64) -> bool {
+        self.player == player && now.saturating_sub(self.since) <= GRANT_WINDOW_MS
+    }
+}
+
 static LAST_INFO: AtomicUsize = AtomicUsize::new(0);
 static LAST_COUNTED_TARGET: AtomicU64 = AtomicU64::new(0);
 static LAST_COUNTED_MS: AtomicU64 = AtomicU64::new(0);
@@ -191,12 +205,12 @@ pub fn observe_damage(damage_info: *mut c_void) {
         if locked != 0 {
             let damage_type = unsafe { info.add(locked).read() };
             if damage_type == DEATHBLOW_DAMAGE_TYPE {
-                mark_pending(config, "type5", hp_damage, target);
+                mark_pending(config, "type5", hp_damage, target, player_addr);
             } else if deathblow_sized {
                 // The learned byte can be wrong or the type may not be filled
                 // for every deathblow animation; keep the size fallback so a
                 // deathblow is never silently lost.
-                mark_pending(config, "size", hp_damage, target);
+                mark_pending(config, "size", hp_damage, target, player_addr);
             } else if config.debug {
                 log::debug!("DEATHBLOW_PAPER skip type={damage_type} at 0x{locked:x} damage={hp_damage}");
             }
@@ -229,16 +243,16 @@ pub fn observe_damage(damage_info: *mut c_void) {
                 );
             }
         }
-        mark_pending(config, "size", hp_damage, target);
+        mark_pending(config, "size", hp_damage, target, player_addr);
         return;
     }
 
     if deathblow_sized {
-        mark_pending(config, "size", hp_damage, target);
+        mark_pending(config, "size", hp_damage, target, player_addr);
     }
 }
 
-fn mark_pending(config: &DeathblowPaper, reason: &str, hp_damage: i32, target: u64) {
+fn mark_pending(config: &DeathblowPaper, reason: &str, hp_damage: i32, target: u64, player: u64) {
     // One deathblow may surface as several damage events on the same target.
     // Collapse repeats within the dedup window so it is paid once; a second
     // real deathblow on a different target is counted separately.
@@ -247,60 +261,78 @@ fn mark_pending(config: &DeathblowPaper, reason: &str, hp_damage: i32, target: u
     let last_ms = LAST_COUNTED_MS.load(Ordering::Acquire);
     if last_target == target && now.saturating_sub(last_ms) < DEDUP_WINDOW_MS {
         if config.debug {
-            log::debug!(
-                "DEATHBLOW_PAPER duplicate target={target:#x} damage={hp_damage}"
-            );
+            log::debug!("DEATHBLOW_PAPER duplicate target={target:#x} damage={hp_damage}");
         }
         return;
     }
     LAST_COUNTED_TARGET.store(target, Ordering::Release);
     LAST_COUNTED_MS.store(now, Ordering::Release);
-    PENDING.fetch_add(1, Ordering::AcqRel);
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(PendingGrant { player, since: now });
     if config.debug {
-        log::info!(
-            "DEATHBLOW_PAPER detected reason={reason} damage={hp_damage} target={target:#x}"
-        );
+        log::info!("DEATHBLOW_PAPER detected reason={reason} damage={hp_damage} target={target:#x}");
     }
 }
 
-/// Pay out every confirmed deathblow: each pending count grants `gain` dolls.
-/// Runs on the input thread, so the inventory lock is never taken inside the
-/// damage hook.
+/// Only failures before a write can be retried. A full bag settles the reward.
 pub fn tick() {
     let Some(config) = INSTANCE.get() else {
         return;
     };
     if !config.enabled {
-        PENDING.store(0, Ordering::Release);
         return;
     }
-    let count = PENDING.swap(0, Ordering::AcqRel);
-    if count == 0 {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_empty() {
         return;
     }
-    let gain = u64::from(count)
-        .saturating_mul(u64::from(config.gain))
-        .min(u64::from(u16::MAX)) as u16;
-    if gain == 0 {
-        return;
-    }
+    let player = game::player_ins().map(|p| p as u64);
+    settle(&mut pending, config, player, now_ms(), inventory::add_emblems);
+}
 
-    let added = inventory::add_emblems(gain);
-    if config.debug {
-        log::info!(
-            "DEATHBLOW_PAPER grant requested={} added={} count={}",
-            gain,
-            added,
-            count
-        );
+fn settle(
+    pending: &mut Vec<PendingGrant>,
+    config: &DeathblowPaper,
+    player: Option<u64>,
+    now: u64,
+    grant: impl FnOnce(u16) -> Result<inventory::Grant, inventory::GrantError>,
+) {
+    let queued = pending.len();
+    pending.retain(|item| player.is_some_and(|p| item.current(p, now)));
+    let count = pending.len();
+    if config.debug && queued != count {
+        log::debug!("DEATHBLOW_PAPER expired or player changed count={}", queued - count);
     }
-    if config.debug && added < gain {
-        log::debug!(
-            "DEATHBLOW_PAPER wanted {} but added {} (cap full or row missing)",
-            gain,
-            added
-        );
+    if count == 0 || config.gain == 0 {
+        pending.clear();
+        return;
     }
+    let gain = u16::try_from(count).unwrap_or(u16::MAX).saturating_mul(config.gain);
+    match grant(gain) {
+        Ok(result) => {
+            if config.debug {
+                log::info!(
+                    "DEATHBLOW_PAPER grant requested={gain} added={} count={count} normal={}->{} cap={}",
+                    result.after - result.before,
+                    result.before,
+                    result.after,
+                    result.cap
+                );
+            }
+        }
+        Err(inventory::GrantError::Unverified) => {
+            log::warn!("DEATHBLOW_PAPER write not confirmed requested={gain}, no retry");
+        }
+        Err(reason) => {
+            if config.debug {
+                log::debug!("DEATHBLOW_PAPER retry requested={gain} reason={reason:?}");
+            }
+            return;
+        }
+    }
+    pending.clear();
 }
 
 /// Learning state for the undocumented damage-type byte.
@@ -451,5 +483,57 @@ mod tests {
         let paper = DeathblowPaper::from_text("忍杀造纸: 关\n忍杀造纸判定: 阈值\n");
         assert!(!paper.enabled);
         assert!(!paper.learn_type);
+    }
+
+    #[test]
+    fn retry_only_before_write_and_expire_each_reward_independently() {
+        let config = DeathblowPaper::from_text("deathblow paper amount: 2");
+        let mut pending = vec![PendingGrant { player: 7, since: 0 }];
+        settle(&mut pending, &config, Some(7), 20, |_| {
+            Err(inventory::GrantError::Unavailable)
+        });
+        assert_eq!(pending.len(), 1);
+        pending.push(PendingGrant { player: 7, since: 400 });
+        settle(&mut pending, &config, Some(7), 490, |gain| {
+            assert_eq!(gain, 4);
+            Err(inventory::GrantError::MissingRow)
+        });
+        settle(&mut pending, &config, Some(7), 510, |gain| {
+            assert_eq!(gain, 2);
+            Ok(inventory::Grant {
+                before: 0,
+                after: 2,
+                cap: 30,
+            })
+        });
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn never_repay_full_or_unverified_grants() {
+        let config = DeathblowPaper::from_text("");
+        for result in [
+            Ok(inventory::Grant {
+                before: 30,
+                after: 30,
+                cap: 30,
+            }),
+            Err(inventory::GrantError::Unverified),
+        ] {
+            let mut pending = vec![PendingGrant { player: 7, since: 0 }];
+            settle(&mut pending, &config, Some(7), 10, |_| result);
+            settle(&mut pending, &config, Some(7), 20, |_| panic!("duplicate grant"));
+            assert!(pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn never_transfer_grants_between_players() {
+        let config = DeathblowPaper::from_text("");
+        for player in [None, Some(8)] {
+            let mut pending = vec![PendingGrant { player: 7, since: 0 }];
+            settle(&mut pending, &config, player, 10, |_| panic!("wrong player"));
+            assert!(pending.is_empty());
+        }
     }
 }

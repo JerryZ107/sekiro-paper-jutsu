@@ -17,6 +17,7 @@ mod load_console;
 mod logger;
 mod memory;
 mod menu_probe;
+mod step_startup;
 mod ui;
 mod window_focus_script;
 
@@ -84,9 +85,15 @@ extern "system" fn DllMain(hmodule: HMODULE, call_reason: u32, _reserved: *mut c
                 INIT_DONE.store(true, Ordering::Release);
                 return;
             }
+            // ModEngine must see the game's first file requests, including the title screen.
+            // Even the uncached sidestep check can take several seconds.
             log::warn!("init: chainload begin");
-            chainload(&dir_path);
-            log::warn!("init: chainload done");
+            let started = Instant::now();
+            let modengine_loaded = chainload(&dir_path);
+            log::warn!("init: chainload done in {:?}", started.elapsed());
+            if modengine_loaded {
+                step_startup::after_chainload(&dir_path);
+            }
             modify(&dir_path);
         });
     }
@@ -147,7 +154,8 @@ fn load_dll() -> windows::core::Result<DirectInput8CreateFn> {
 //
 //----------------------------------------------------------------------------
 
-fn chainload(path: &Path) {
+fn chainload(path: &Path) -> bool {
+    let mut modengine_loaded = false;
     let res: anyhow::Result<()> = (|| {
         let mut names = Vec::new();
         for entry in fs::read_dir(path)?.filter_map(Result::ok) {
@@ -178,6 +186,7 @@ fn chainload(path: &Path) {
             let loaded = unsafe { LoadLibraryW(PCWSTR::from_raw(path.as_ptr())) };
             match loaded {
                 Ok(_) => {
+                    modengine_loaded |= lossy.eq_ignore_ascii_case("dinput8_modengine.dll");
                     log::debug!("Chainloaded dll: {name:?}");
                     load_console::print_line(&format!("  ✓ {lossy} 已加载"));
                 }
@@ -194,6 +203,7 @@ fn chainload(path: &Path) {
         log::error!("Error occured when chainloading. {e:?}");
         load_console::print_line(&format!("链式加载出错: {e}"));
     }
+    modengine_loaded
 }
 
 //----------------------------------------------------------------------------
@@ -362,7 +372,7 @@ fn modify(path: &Path) {
         let modification = Mod::new(&path)?;
         init_step(5, "Mod created");
         log::warn!(
-            "perf: event-driven inventory refresh, no global keyboard hook, dynamic mouse hook, lock-free input state"
+            "perf: event-driven inventory refresh, WASD polling, physical W hook for pre-turn, dynamic mouse hook"
         );
 
         load_console::print_line("安装伤害事件钩子…");

@@ -71,19 +71,21 @@ the fields in the table -> repack to DCX -> re-read to verify.
 Note: this is a global param change, unrelated to per-save state; if another mod overwrites
 the same param file you have to run the tool again.
 
-## Old saves: strict runtime rule (src/emblem.rs)
+## Old saves: strict runtime rule (src/features/emblem_cap.rs)
 
 Param edits only change the starting value for **new saves**: the game writes the cap into the
 save when a skill is learned, so a finished old save will not grow from a param edit. That part
-is handled by `src/emblem.rs`:
+is handled by `src/features/emblem_cap.rs`:
 
-- Every frame it reads the five learned-skill flags from the **live inventory**:
+- It reads the five learned-skill flags from the **live inventory**:
   `650000 / 650100 / 650200 / 650300 / 650400` (the `virtualWeaponId` of SkillParam
   75 / 76 / 175 / 176 / 603, i.e. 形代所持上限+1A…+1E).
 - `i` = how many of those five items are present (0–5); the cap is **exactly `20 + 2 * i`**,
-  written to `PlayerData+0x146` in the same frame.
-- Learning a cap skill adds its inventory item, so the next frame `i` increases and the cap is
-  rewritten immediately. Learning a non-cap skill does not change any of the five flags.
+  written to `PlayerData+0x146`.
+- Loading a save, changing characters or rebuilding the bag triggers a scan and one follow-up after 1 s.
+  Closing the menu or changing the live cap triggers an immediate scan. There is no periodic scan during combat.
+- Increases apply immediately. A decrease requires complete scans with the normal emblem row present
+  and matching skill flags at least one second apart.
 - There is no state file, no cfg learned-count seed, and no inference from the old cap value.
 - If the live inventory is not ready (loading screen), it writes nothing and waits.
 - Log line on change: `emblem: skills A=1 B=1 C=0 D=1 E=0 -> i=3 cap=26`.

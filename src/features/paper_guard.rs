@@ -20,12 +20,8 @@
 // for prosthetic tools. The tier table above is therefore applied to the normal
 // stock alone, so a short normal stock downgrades exactly as specified.
 //
-// The inventory is scanned by `inventory.rs`, one pass, and the row layout is
-// cached. The stock itself is re-read from those live rows on every hit
-// (`live_stock`), so a rebuilt inventory (save load, respawn, area change) can
-// never answer with the previous inventory's paper count. Zero paper is a
-// normal, persistent state: it must not be treated as a cache miss that
-// triggers a full rescan on every damage event.
+// Read a fresh inventory before planning, then scan again before spending.
+// A rebuilt bag may reuse its address with a different row layout.
 //
 //----------------------------------------------------------------------------
 
@@ -154,16 +150,11 @@ impl PaperGuard {
                     snapshot.normal,
                     snapshot.base
                 );
-                let base = snapshot.base as *const u8;
-                for &off in &snapshot.normal_offsets[..snapshot.normal_count as usize] {
-                    let item_id = unsafe { memory::read_u32(base, off + 4) } & 0x00ff_ffff;
-                    let quantity = unsafe { memory::read_u16(base, off + 8) };
-                    log::info!("PAPER_ROW normal off={off:#x} id={item_id} qty={quantity}");
+                for &(off, quantity) in &snapshot.normal_rows[..snapshot.normal_count as usize] {
+                    log::info!("PAPER_ROW normal off={off:#x} id={} qty={quantity}", inventory::NORMAL_EMBLEM_GOODS_ID);
                 }
-                for &off in &snapshot.temp_offsets[..snapshot.temp_count as usize] {
-                    let item_id = unsafe { memory::read_u32(base, off + 4) } & 0x00ff_ffff;
-                    let quantity = unsafe { memory::read_u16(base, off + 8) };
-                    log::info!("PAPER_ROW temp off={off:#x} id={item_id} qty={quantity}");
+                for &(off, quantity) in &snapshot.temp_rows[..snapshot.temp_count as usize] {
+                    log::info!("PAPER_ROW temp off={off:#x} id={} qty={quantity}", inventory::TEMP_EMBLEM_GOODS_ID);
                 }
             }
         }
@@ -284,13 +275,10 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
     };
 
     let Some(stock) = guard.read_stock() else {
-        // The cached inventory image is not valid for the current inventory
-        // (loading screen, save just loaded, first hit after boot). Spending
-        // from an unknown stock could write a stale base, so the hit is not
-        // mitigated. This is logged separately from "really has 0 paper".
+        // An unreadable or invalid bag is distinct from a valid empty one.
         if guard.debug {
             log::info!(
-                "PAPER_SKIP_NOSTOCK tier={tier:?} raw={raw_damage} (inventory cache not ready)"
+                "PAPER_SKIP_NOSTOCK tier={tier:?} raw={raw_damage} (inventory scan unavailable)"
             );
         }
         return None;

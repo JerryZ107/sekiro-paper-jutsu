@@ -1,0 +1,17 @@
+Paper Jutsu with automatic sidesteps
+
+Full package
+Exit Sekiro. Copy the files beside sekiro.exe and start the game normally. Keep AshinaStep.exe and dinput8_modengine.dll in place. No separate installer launch is required. Press Esc, then F6 for Ashina Left Sidestep or F7 for Ashina Right Sidestep. Existing keybind JSON files remain in use.
+
+Back up matching files first. Preserve custom modengine.ini and battle_instinct.cfg settings. If you use another loader, resolve DLL conflicts before copying. Avoid overwriting an unrelated dinput8.dll or version.dll.
+
+ModEngine loads first. A background check backs up existing animation files and scripts and appends the moves. If the game cached older files during the first update, restart it once. It skips unchanged files on future launches. Conflicting IDs and unsupported scripts or graphs stop the update. See battle_instinct_step.log and battle_instinct.log. Multiple loader layers are not merged automatically.
+
+The full archive includes a Resurrection-based spirit emblem bundle at mods/param/gameparam/gameparam.parambnd.dcx. Skip this file if another mod already supplies it. The sidestep tool leaves parameters alone. Paper Jutsu's version.dll can update existing spirit emblem parameters according to battle_instinct.cfg. Disable the paper cap feature before launch to retain the current rules.
+
+Standalone tool
+If you downloaded only AshinaStep.exe and this guide, Battle Instinct is required. With older DLLs exit the game and run the tool manually. For custom paths use
+AshinaStep.exe --check "Game folder" "Active mods folder"
+AshinaStep.exe --apply "Game folder" "Active mods folder"
+
+To revert, exit Sekiro and move AshinaStep.exe out first. Use target.txt and new-files.txt in the relevant BI-step-backup folder, restore backed up files and remove only unchanged files added by the installer.

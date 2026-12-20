@@ -4,8 +4,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use crate::{
     action::{self, ATTACK, BLOCK, CROUCH, GRAPPLE, INTERACT, JUMP, SPRINT, USE_PROSTHETIC, VANILLA_ART_INPUT},
     bindings,
-    config::{Config, Release, ToolTail},
-    device::{Gamepad, KeyHoldTracker, install_physical_w_tracker, is_key_down, is_physical_w_down, physical_w_ready},
+    config::{Config, Release, StepSide, ToolTail},
+    device::{Gamepad, KeyHoldTracker, install_physical_w_tracker, is_key_down, is_physical_w_down},
     features::{
         combat_art::{
             ART_INPUT_PAUSE_DURATION, ATTACK_SUPRESSION_DURATION, BLOCK_INJECTION_DURATION, CombatArt, CombatArtState,
@@ -69,6 +69,7 @@ pub struct Mod {
     emblem: Emblem,
     flow: Flow,
     combat_art: CombatArtState,
+    sidestep_suppressed: u64,
     disable_block: bool,
     /// Which situations realign the facing. Sourced only from the cfg file; see
     /// [`RealignCfg`]. Guard and sprint default to on; idle and action default
@@ -128,6 +129,7 @@ impl Mod {
                 Some(Gamepad::new()?)
             },
             combat_art,
+            sidestep_suppressed: 0,
             action_frame: ActionFrame::default(),
             direction: DirectionBuffer::new(),
             crouch_hold: KeyHoldTracker::new(),
@@ -181,6 +183,7 @@ impl Mod {
     }
 
     fn reset_binding_runtime_state(&mut self) {
+        self.sidestep_suppressed = 0;
         self.combat_art.combo.clear();
         self.crouch_hold.clear();
         self.prev_crouch_action = false;
@@ -205,9 +208,6 @@ impl Mod {
         self.pretend_w_mask_after = 0;
     }
 
-    /// Release a synthetic W that was injected on the previous game tick.
-    /// This must happen before `is_key_down(VK_W)` is sampled for the combo
-    /// direction buffer, otherwise a pre-turn W would look like a player input.
     /// Cancel the synthetic W when gameplay processing is paused (menu/overlay)
     /// so a held key cannot leak into the next gameplay frame.
     pub fn cancel_pretend_w(&mut self) {
@@ -306,15 +306,9 @@ impl Mod {
         let injected_w_active = self.step_pretend_w();
 
         /***** keystates *****/
-        // The combo direction buffer must use physical W only. The low-level
-        // hook excludes LLKHF_INJECTED events, so the synthetic pre-turn W can
-        // never be mistaken for a player direction input.
-        let w_down = if physical_w_ready() {
-            is_physical_w_down()
-        } else {
-            // Fallback while the hook thread is starting up.
-            is_key_down(VK_W) && !injected_w_active
-        };
+        let polled_w = is_key_down(VK_W);
+        let hook_w = is_physical_w_down();
+        let w_down = forward_down(polled_w, hook_w, injected_w_active);
         let a_down = is_key_down(VK_A);
         let s_down = is_key_down(VK_S);
         let d_down = is_key_down(VK_D);
@@ -356,6 +350,9 @@ impl Mod {
             combo_left,
             crouch_held,
         );
+        if self.action_frame.pressed(ArtToken::Up) {
+            log::debug!("COMBO_UP polled_w={polled_w} hook_w={hook_w} preturn_mask={injected_w_active}");
+        }
 
         /***** parse the action bitflags from the shared frame *****/
         let attacking = self.action_frame.held(ArtToken::Attack);
@@ -410,9 +407,18 @@ impl Mod {
             self.combat_art.combo.clear();
         }
         let mut completed_art: Option<(UID, ArtCombo)> = None;
+        let mut sidestep = None;
         if let Some(key) = matched_key {
             match self.config.resolve(key) {
                 Some(Release::Art(uid)) => completed_art = Some((uid, ArtCombo::from_packed(key))),
+                Some(Release::Sidestep(side)) => {
+                    sidestep = Some((side, ArtCombo::from_packed(key)));
+                    self.combat_art.clear_fire();
+                    self.combat_art.clear_queued();
+                    self.combat_art.attack_delay = 0;
+                    self.combat_art.injected_blocks = 0;
+                    log::debug!("ASHINA_SIDESTEP combo={key:#x} side={side:?}");
+                }
                 Some(Release::Tool(uid)) => {
                     if let Some(tail) = prosthetic::tool_tail_of_key(key) {
                         if !self.prosthetic.arm_tool(uid, tail, &self.config) {
@@ -423,6 +429,8 @@ impl Mod {
                 None => {}
             }
         }
+
+        apply_sidestep(&mut input_handler.action, &mut self.sidestep_suppressed, sidestep);
 
         /***** prosthetic per-frame side effects (q/t swallow, hold, lock, return) *****/
         self.prosthetic
@@ -468,7 +476,7 @@ impl Mod {
 
         /***** query the desired combat art *****/
         let mut performed_block_free_art_just_now = false;
-        let performed_art_just_now = blocking && attacked_just_now && !late_rl_rejected;
+        let performed_art_just_now = sidestep.is_none() && blocking && attacked_just_now && !late_rl_rejected;
         let mut pending_rl = false;
         if !self.combat_art.swapout_countdown.is_done() {
             // fix buggy behavior of sakura dance, ashina cross and one mind
@@ -767,8 +775,35 @@ impl Mod {
     }
 }
 
+/// Poll W just like A/S/D. The hook can miss a press or release, so only
+/// trust it while our own pre-turn pulse (including its release guard)
+/// makes the polled state ambiguous.
+fn forward_down(polled: bool, physical_hook: bool, injected_w_active: bool) -> bool {
+    if injected_w_active { physical_hook } else { polled }
+}
+
+// The input handler measures duration for all 33 action channels. The player
+// script reads this otherwise unused pair for one update (see ashina_step.hks).
+// Never synthesize a dodge: a rejected request must not fall back to a step.
+fn apply_sidestep(action: &mut u64, suppressed: &mut u64, request: Option<(StepSide, ArtCombo)>) {
+    *suppressed &= *action;
+    if let Some((side, combo)) = request {
+        *suppressed |= combo_action_mask(combo);
+        *action |= match side {
+            StepSide::Left => (1 << 22) | (1 << 23),
+            StepSide::Right => (1 << 22) | (1 << 24),
+        };
+    }
+    *action &= !*suppressed;
+}
+
 fn collect_availability_uids(config: &Config) -> Vec<UID> {
-    let mut uids: Vec<UID> = config.combos.values().map(Release::uid).collect();
+    let mut uids: Vec<UID> = config
+        .combos
+        .values()
+        .filter(|release| !matches!(release, Release::Sidestep(_)))
+        .map(Release::uid)
+        .collect();
     uids.extend(config.tool_on_t);
     uids.extend(config.tool_on_q);
     uids.sort_unstable();
@@ -831,6 +866,7 @@ where
     let previous = std::mem::take(&mut config.combos);
     for (key, release) in previous.iter() {
         let resolved = match release {
+            Release::Sidestep(_) => Some(release),
             Release::Art(uid) => resolve_available_art_with(uid, &mut available).map(Release::Art),
             Release::Tool(uid) => available(uid).then_some(Release::Tool(uid)),
         };
@@ -969,6 +1005,85 @@ mod availability_tests {
 
     fn key(tokens: &[ArtToken]) -> u16 {
         pack_tokens(tokens)
+    }
+
+    #[test]
+    fn forward_combo_survives_missed_hook_events() {
+        use crate::{frame::Frames, input::ComboWindow};
+        let mut combo = ComboWindow::new(Frames::standard(6), Frames::standard(18), Frames::standard(60));
+        let mut directions = DirectionBuffer::new();
+        // Repeat W + block with the hook stuck up, then stuck down.
+        // Each repeat needs a fresh press edge and a held W on the next frame.
+        for hook in [false, false, true, true] {
+            for (polled, block) in [(true, false), (true, true), (false, false)] {
+                let w = forward_down(polled, hook, false);
+                let (up, right, down, left) = directions.update(None, w, false, false, false);
+                combo.tick(up, right, down, left, block, false, false, false, false, false, false);
+                assert_eq!(
+                    combo.take_completed_combo(),
+                    block.then_some(ArtCombo::pair(ArtToken::Up, ArtToken::Block))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preturn_filters_only_the_synthetic_forward_press() {
+        assert!(!forward_down(true, false, true));
+        assert!(forward_down(true, true, true));
+        assert!(forward_down(false, true, true));
+        assert!(!forward_down(false, true, false));
+    }
+
+    #[test]
+    fn innate_sidestep_uses_normal_schemes_without_inventory_or_equipping() {
+        use crate::bindings::{KeyToken, UiBindings};
+        let mut config = Config::default();
+        let mut ui = UiBindings::default();
+        ui.upsert(
+            Release::Sidestep(StepSide::Left).uid(),
+            vec![
+                vec![KeyToken::Left, KeyToken::Interact],
+                vec![KeyToken::Block, KeyToken::Right, KeyToken::Jump],
+            ],
+        );
+        ui.upsert(
+            Release::Sidestep(StepSide::Right).uid(),
+            vec![vec![KeyToken::Right, KeyToken::Attack]],
+        );
+        bindings::apply_to_config(&mut config, &ui).unwrap();
+        assert!(collect_availability_uids(&config).is_empty());
+        filter_config_by_availability_with(&mut config, |_| panic!("inventory lookup"));
+        for combo in [
+            key(&[ArtToken::Left, ArtToken::Interact]),
+            key(&[ArtToken::Block, ArtToken::Right, ArtToken::Jump]),
+        ] {
+            assert_eq!(config.resolve(combo), Some(Release::Sidestep(StepSide::Left)));
+        }
+        assert_eq!(
+            config.resolve(key(&[ArtToken::Right, ArtToken::Attack])),
+            Some(Release::Sidestep(StepSide::Right))
+        );
+    }
+
+    #[test]
+    fn sidestep_pulses_once_and_leaves_unbound_steps_alone() {
+        let mut suppressed = 0;
+        let mut action = SPRINT | DODGE;
+        apply_sidestep(&mut action, &mut suppressed, None);
+        assert_eq!(action, SPRINT | DODGE);
+        let combo = ArtCombo::pair(ArtToken::Left, ArtToken::Interact);
+        action = INTERACT;
+        apply_sidestep(&mut action, &mut suppressed, Some((StepSide::Left, combo)));
+        assert_eq!(action, (1 << 22) | (1 << 23));
+        action = INTERACT;
+        apply_sidestep(&mut action, &mut suppressed, Some((StepSide::Right, combo)));
+        assert_eq!(action, (1 << 22) | (1 << 24));
+        for (raw, expected) in [(INTERACT, 0), (DODGE, DODGE), (INTERACT, INTERACT)] {
+            action = raw;
+            apply_sidestep(&mut action, &mut suppressed, None);
+            assert_eq!(action, expected);
+        }
     }
 
     #[test]

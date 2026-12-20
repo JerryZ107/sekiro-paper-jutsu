@@ -11,17 +11,19 @@
 //  (650000..650400) to the runtime inventory. There is no state file, no cfg
 //  override and no inference from the old cap value.
 //
-//  The scanner itself lives in `inventory.rs`; this module only consumes the
-//  cached cap-skill flags. That keeps the per-frame `process_input` path free
-//  of inventory scans and mirrors dec32/sekiro-battle-instinct's "resolve once,
-//  then use the value" pattern.
-//
+//  Only this feature remembers which player's inventory it last scanned.
+//  Paper counts and row locations are never reused.
 //----------------------------------------------------------------------------
 
 #[cfg(test)]
 use std::{fs, path::Path};
 
-use crate::{game, inventory, memory};
+use std::time::{Duration, Instant};
+
+use crate::{
+    game::{self, ID},
+    inventory, memory, menu_probe,
+};
 
 /// Fixed acceptance rule: initial cap 20, +2 for each of the five skills.
 const BASE_CAP: u32 = 20;
@@ -31,10 +33,90 @@ const SKILL_COUNT: usize = 5;
 /// PlayerData field used by the game for the live emblem cap.
 const CAP_OFFSET: usize = game::PLAYER_EMBLEM_CAP_OFFSET;
 
+// One follow-up after a load, plus confirmation only for decreases.
+const LOAD_RECHECK: Duration = Duration::from_secs(1);
+const CONFIRM_LOWER: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScanKey {
+    player: usize,
+    character: usize,
+    base: usize,
+    menu: u64,
+    cap: u16,
+}
+
+impl ScanKey {
+    fn current() -> Option<Self> {
+        let player = game::player_data()?;
+        Some(Self {
+            player: player as usize,
+            character: game::player_ins()? as usize,
+            base: game::inventory_base()?,
+            menu: menu_probe::menu_close_generation(),
+            cap: unsafe { memory::read_u16(player.cast(), CAP_OFFSET) },
+        })
+    }
+}
+
+#[derive(Default)]
+struct CapChecks {
+    last: Option<ScanKey>,
+    after_load: Option<Instant>,
+    lower: Option<(ScanKey, [bool; SKILL_COUNT], Instant)>,
+}
+
+impl CapChecks {
+    fn due(&self, key: ScanKey, now: Instant) -> bool {
+        self.last != Some(key)
+            || self.after_load.is_some_and(|deadline| now >= deadline)
+            || self
+                .lower
+                .is_some_and(|(_, _, start)| now.duration_since(start) >= CONFIRM_LOWER)
+    }
+
+    fn record_scan(&mut self, key: ScanKey, now: Instant) {
+        let loaded = self
+            .last
+            .is_none_or(|old| old.player != key.player || old.character != key.character || old.base != key.base);
+        if loaded {
+            self.after_load = Some(now + LOAD_RECHECK);
+        } else if self.after_load.is_some_and(|deadline| now >= deadline) {
+            self.after_load = None;
+        }
+        self.last = Some(key);
+    }
+
+    fn confirm(&mut self, key: ScanKey, skills: [bool; SKILL_COUNT], complete: bool, now: Instant) -> bool {
+        self.record_scan(key, now);
+        let target = BASE_CAP + PER_SKILL * count_found(&skills);
+        if target >= u32::from(key.cap) {
+            self.lower = None;
+            return true;
+        }
+        // Never lower the cap using a truncated inventory or a missing paper
+        // row. A genuine zero-skill save can still settle at 20 after load.
+        if !complete {
+            self.lower = None;
+            return false;
+        }
+        match self.lower {
+            Some((prev, flags, start)) if prev == key && flags == skills => {
+                if now.duration_since(start) >= CONFIRM_LOWER {
+                    self.lower = None;
+                    return true;
+                }
+            }
+            _ => self.lower = Some((key, skills, now)),
+        }
+        false
+    }
+}
+
 pub struct Emblem {
     enabled: bool,
     last_i: Option<u32>,
-    last_scan_id: Option<u64>,
+    checks: CapChecks,
     warned_bad_cap: bool,
 }
 
@@ -49,12 +131,12 @@ impl Emblem {
         let mut emblem = Emblem {
             enabled: true,
             last_i: None,
-            last_scan_id: None,
+            checks: CapChecks::default(),
             warned_bad_cap: false,
         };
         emblem.load(text);
         log::warn!(
-            "emblem settings: enabled={} rule=cap {} + {} * i (i from cached inventory snapshot)",
+            "emblem settings: enabled={} rule=cap {} + {} * i (i from cap skills)",
             emblem.enabled,
             BASE_CAP,
             PER_SKILL
@@ -81,24 +163,47 @@ impl Emblem {
             return;
         }
 
-        // Event-driven scan: only when the inventory object or pause-menu
-        // generation changed. The common path uses the lock-free atomic image
-        // and never takes the inventory mutex.
-        inventory::refresh_if_needed();
-        let Some((scan_id, cap_skills)) = inventory::emblem_image() else {
+        let Some(key) = ScanKey::current() else {
+            self.checks = CapChecks::default();
             return;
         };
-        // Apply the cap once per fresh inventory scan, not on every frame.
-        if self.last_scan_id == Some(scan_id) {
+        let now = Instant::now();
+        if !self.checks.due(key, now) {
             return;
         }
-        self.last_scan_id = Some(scan_id);
-
-        let Some(player) = game::player_data() else {
+        let Some(snapshot) = inventory::scan(key.base).filter(|s| s.valid) else {
+            self.checks.record_scan(key, now);
+            self.checks.lower = None;
             return;
         };
-
-        self.apply(player as *mut u8, &cap_skills);
+        // Ask the same native item lookup used by the binding filter about
+        // missing skills. A fixed-size scan may stop before the last skill.
+        let mut skills = snapshot.cap_skills;
+        for (found, uid) in skills.iter_mut().zip(inventory::CAP_SKILL_ITEM_IDS) {
+            if !*found {
+                *found = uid.get_item_id().is_some();
+            }
+        }
+        if ScanKey::current() != Some(key) {
+            self.checks = CapChecks::default();
+            return;
+        }
+        let complete = snapshot.scan_len == inventory::SCAN_LEN && snapshot.normal_count > 0;
+        if !self.checks.confirm(key, skills, complete, now) {
+            log::debug!(
+                "emblem: defer decrease cap={} scanned={:?} verified={skills:?} bytes={} paper_rows={}",
+                key.cap,
+                snapshot.cap_skills,
+                snapshot.scan_len,
+                snapshot.normal_count
+            );
+            return;
+        }
+        self.apply(key.player as *mut u8, &skills);
+        // Cache the post-write value. If the game restores its previous cap
+        // before the next tick, that change must trigger a fresh lookup.
+        let applied = unsafe { memory::read_u16(key.player as *const u8, CAP_OFFSET) };
+        self.checks.last = Some(ScanKey { cap: applied, ..key });
     }
 
     fn apply(&mut self, player: *mut u8, cap_skills: &[bool; 5]) {
@@ -194,5 +299,112 @@ mod tests {
         let mut emblem = test_emblem();
         emblem.load("# paper cap fix: off\n");
         assert!(!emblem.enabled);
+    }
+
+    fn key(cap: u16) -> ScanKey {
+        ScanKey {
+            player: 1,
+            character: 2,
+            base: 3,
+            menu: 0,
+            cap,
+        }
+    }
+
+    #[test]
+    fn late_skills_are_rechecked_even_when_all_addresses_stay_the_same() {
+        let mut checks = CapChecks::default();
+        let start = Instant::now();
+        let full = key(30);
+        assert!(!checks.confirm(full, [false; 5], true, start));
+        assert!(!checks.due(full, start + Duration::from_millis(16)));
+        assert!(checks.due(full, start + LOAD_RECHECK));
+        assert!(checks.confirm(full, [true; 5], true, start + LOAD_RECHECK));
+        assert!(checks.lower.is_none());
+        assert!(!checks.due(full, start + Duration::from_secs(60)));
+        let mut checks = CapChecks::default();
+        let low = key(20);
+        assert!(checks.confirm(low, [false; 5], true, start));
+        assert!(checks.due(low, start + LOAD_RECHECK));
+        assert!(checks.confirm(low, [true; 5], true, start + LOAD_RECHECK));
+        assert!(!checks.due(low, start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn zero_skill_save_can_lower_the_cap_after_stable_reads() {
+        let mut checks = CapChecks::default();
+        let start = Instant::now();
+        let full = key(30);
+        assert!(!checks.confirm(full, [false; 5], true, start));
+        assert!(!checks.due(full, start + Duration::from_millis(999)));
+        assert!(checks.confirm(full, [false; 5], true, start + CONFIRM_LOWER));
+    }
+
+    #[test]
+    fn interrupted_or_incomplete_scans_do_not_confirm_a_decrease() {
+        let mut checks = CapChecks::default();
+        let start = Instant::now();
+        let old = key(30);
+        let new = ScanKey { character: 9, ..old };
+        let empty = [false; 5];
+        assert!(!checks.confirm(old, empty, true, start));
+        assert!(checks.due(new, start));
+        assert!(!checks.confirm(new, empty, true, start + CONFIRM_LOWER));
+        assert!(!checks.confirm(new, empty, false, start + CONFIRM_LOWER * 2));
+        assert!(!checks.confirm(new, empty, true, start + CONFIRM_LOWER * 3));
+        assert!(!checks.confirm(new, [true, false, false, false, false], true, start + CONFIRM_LOWER * 4));
+    }
+
+    #[test]
+    fn menu_and_cap_changes_do_not_start_a_polling_loop() {
+        let mut checks = CapChecks::default();
+        let start = Instant::now();
+        let full = key(30);
+        assert!(checks.confirm(full, [true; 5], true, start));
+        assert!(!checks.due(full, start + Duration::from_millis(500)));
+        assert!(checks.due(full, start + LOAD_RECHECK));
+        assert!(checks.confirm(full, [true; 5], true, start + LOAD_RECHECK));
+        let menu = ScanKey { menu: 1, ..full };
+        assert!(checks.due(menu, start + LOAD_RECHECK));
+        assert!(checks.confirm(menu, [true; 5], true, start + LOAD_RECHECK));
+        assert!(!checks.due(menu, start + Duration::from_secs(600)));
+        let raised = ScanKey { cap: 31, ..menu };
+        assert!(checks.due(raised, start + Duration::from_secs(2)));
+        assert!(!checks.confirm(raised, [true; 5], true, start + Duration::from_secs(2)));
+        assert!(checks.due(raised, start + Duration::from_secs(3)));
+        assert!(checks.confirm(raised, [true; 5], true, start + Duration::from_secs(3)));
+        assert!(!checks.due(raised, start + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn reloading_restarts_the_single_follow_up_but_an_increase_is_immediate() {
+        let mut checks = CapChecks::default();
+        let start = Instant::now();
+        let low = key(20);
+        assert!(checks.confirm(low, [true; 5], true, start));
+        let moved = ScanKey { base: 4, ..low };
+        let reload = start + Duration::from_millis(700);
+        assert!(checks.due(moved, reload));
+        assert!(checks.confirm(moved, [false; 5], true, reload));
+        assert!(!checks.due(moved, start + LOAD_RECHECK));
+        assert!(checks.due(moved, reload + LOAD_RECHECK));
+        assert!(checks.confirm(moved, [false; 5], true, reload + LOAD_RECHECK));
+        assert!(!checks.due(moved, reload + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn actual_cap_writes_follow_each_saves_skills() {
+        let mut emblem = test_emblem();
+        let mut player = [0u8; CAP_OFFSET + 2];
+        player[CAP_OFFSET..].copy_from_slice(&15u16.to_le_bytes());
+        for learned in [0, 1, 5, 0, 2, 5] {
+            let mut skills = [false; SKILL_COUNT];
+            skills[..learned].fill(true);
+            emblem.apply(player.as_mut_ptr(), &skills);
+            assert_eq!(
+                unsafe { memory::read_u16(player.as_ptr(), CAP_OFFSET) },
+                20 + 2 * learned as u16
+            );
+        }
     }
 }

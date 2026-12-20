@@ -36,11 +36,23 @@ pub enum ToolFirst {
     Switch,
 }
 
+/// Editor-only UID. Never pass this to the game's item or equip functions.
+pub const ASHINA_SIDESTEP: UID = 9901;
+pub const ASHINA_RIGHT_SIDESTEP: UID = 9902;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepSide {
+    Left,
+    Right,
+}
+
 /// What a bound key sequence releases.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Release {
     /// Combat art: equip the art slot, then inject BLOCK+ATTACK.
     Art(UID),
+    /// Innate movement art, independent of inventory and the equipped slot.
+    Sidestep(StepSide),
     /// Prosthetic tool: equip/activate the tool, then inject USE_PROSTHETIC.
     Tool(UID),
 }
@@ -49,6 +61,8 @@ impl Release {
     #[inline(always)]
     pub fn uid(self) -> UID {
         match self {
+            Release::Sidestep(StepSide::Left) => ASHINA_SIDESTEP,
+            Release::Sidestep(StepSide::Right) => ASHINA_RIGHT_SIDESTEP,
             Release::Art(uid) | Release::Tool(uid) => uid,
         }
     }

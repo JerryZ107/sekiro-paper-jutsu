@@ -20,6 +20,10 @@ This repository bundles the following third-party components for convenience:
 If you are a rights holder and want a bundled file removed, please open an issue in this
  repository.
 
+## Ashina Sidestep
+
+The local asset pack in `third_party/ashina_step` uses Sekiro 1.06 player resources, the left dodge clip and timeline from Ashina Esoteric Arts Extended 1.1 (vanilla underwater), its mirrored right step, and a transition script based on SekiroHKS. The extraction and patch sources are in `tools/ashina_step`. Check redistribution permissions before publishing these files.
+
 ## from-singleton
 
 - Author: Dasaav

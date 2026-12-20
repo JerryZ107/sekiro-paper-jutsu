@@ -10,7 +10,10 @@ use anyhow::{Context, Result, anyhow};
 use crate::binding_validation::{BindingValidationError, validate_scheme, validate_scheme_set};
 
 use crate::{
-    config::{ComboWindows, Config, MAX_COMBO_WINDOW_MS, MIN_COMBO_WINDOW_MS, Release, ToolFirst, ToolTail},
+    config::{
+        ASHINA_RIGHT_SIDESTEP, ASHINA_SIDESTEP, ComboWindows, Config, MAX_COMBO_WINDOW_MS, MIN_COMBO_WINDOW_MS, Release,
+        StepSide, ToolFirst, ToolTail,
+    },
     input::{ArtToken, pack_tokens},
 };
 
@@ -885,7 +888,11 @@ pub fn apply_to_config(config: &mut Config, ui: &UiBindings) -> Result<()> {
             }
             let packed = pack_tokens(&tokens);
             let release = match category {
-                BindingCategory::CombatArt => Release::Art(*uid),
+                BindingCategory::CombatArt => match *uid {
+                    ASHINA_SIDESTEP => Release::Sidestep(StepSide::Left),
+                    ASHINA_RIGHT_SIDESTEP => Release::Sidestep(StepSide::Right),
+                    _ => Release::Art(*uid),
+                },
                 BindingCategory::Prosthetic => Release::Tool(*uid),
             };
             if let Some(previous) = config.combos.insert(packed, release) {

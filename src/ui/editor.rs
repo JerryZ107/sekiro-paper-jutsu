@@ -1,7 +1,7 @@
 use super::i18n;
 use crate::binding_validation::BindingValidationError;
 use crate::bindings::{BindingCategory, BindingSnapshot, BindingSource, KeyToken};
-use crate::config::ComboWindows;
+use crate::config::{ASHINA_RIGHT_SIDESTEP, ASHINA_SIDESTEP, ComboWindows};
 
 /// Number of global combo-window inputs shown in the editor.
 pub const WINDOW_FIELD_COUNT: usize = 3;
@@ -262,6 +262,14 @@ impl Editor {
         let category = crate::bindings::category_for_uid(uid)?;
         let name = snapshot
             .name(uid)
+            .filter(|name| {
+                uid != ASHINA_SIDESTEP || !matches!(*name, "苇名·侧身" | "苇名流·侧身" | "苇名流侧身" | "Ashina Sidestep")
+            })
+            .or_else(|| match uid {
+                ASHINA_SIDESTEP => Some(i18n::pick("苇名流·左侧身", "Ashina Left Sidestep")),
+                ASHINA_RIGHT_SIDESTEP => Some(i18n::pick("苇名流·右侧身", "Ashina Right Sidestep")),
+                _ => None,
+            })
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("UID {uid}"));
         let existing = snapshot.entries_for_uid(uid);
@@ -321,6 +329,31 @@ impl Editor {
         self.schemes != self.original
             || self.tool_lock_text != self.tool_lock_original_text
             || self.windows.iter().any(WindowField::is_dirty)
+    }
+
+    pub fn switch_target(&self) -> u32 {
+        match self.uid {
+            ASHINA_SIDESTEP => ASHINA_RIGHT_SIDESTEP,
+            _ => ASHINA_SIDESTEP,
+        }
+    }
+
+    pub fn switch_art(&mut self, target: u32) {
+        if self.modal.is_some() {
+            return;
+        }
+        if self.is_dirty() || !self.profile_name_text.is_empty() {
+            self.show_message(i18n::pick(
+                "请先保存或取消当前更改，再切换招式。",
+                "Save or cancel your changes before switching arts.",
+            ));
+            return;
+        }
+        if let Some(mut next) = Self::new(target, self.snapshot.clone()) {
+            next.menu_uid = self.menu_uid;
+            next.menu_category = self.menu_category;
+            *self = next;
+        }
     }
 
     pub fn has_tool_lock_setting(&self) -> bool {
@@ -1018,6 +1051,7 @@ pub struct GridItem {
 pub struct Layout {
     pub panel: Rect,
     pub title: Rect,
+    pub switch_art: Rect,
     pub category: Rect,
     pub mode: Rect,
     pub mode_left: Rect,
@@ -1104,8 +1138,10 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
     let panel = Rect::new(0, 0, w, h);
     let content_l = m;
     let content_r = w - m;
-    let title = Rect::new(content_l, 14, content_r, 58);
-    let category = Rect::new(content_l, 58, content_r, 82);
+    let switch_art = Rect::new(content_r - (w / 3).min(240), 26, content_r, 70);
+    let header_r = switch_art.l - 8;
+    let title = Rect::new(content_l, 14, header_r, 58);
+    let category = Rect::new(content_l, 58, header_r, 82);
     let mode_rect = Rect::new(content_l, 92, content_r, 134);
     let arrow_w = 42;
     let mode_left = Rect::new(content_l, mode_rect.t, content_l + arrow_w, mode_rect.b);
@@ -1303,6 +1339,7 @@ pub fn layout(editor: &Editor, w: i32, h: i32) -> Layout {
     Layout {
         panel,
         title,
+        switch_art,
         category,
         mode: mode_rect,
         mode_left,

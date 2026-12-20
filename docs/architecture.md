@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | 1. 流派招式键位 | `features/combat_art.rs` | 招式 UID、fallback、swap-out 计时、Action 注入状态、队列状态 |
 | 2. 义手忍具键位 | `features/prosthetic.rs` | 忍具槽位、装备/回滚、first-key/tail 状态机、USE 注入状态 |
-| 3. 纸人上限 | `features/emblem_cap.rs` + `inventory.rs` | 从共享背包快照读取 5 个上限技能，只在新快照上写 `PlayerData+0x146` |
-| 4. 纸人替伤 | `features/paper_guard.rs` + `inventory.rs` | 只读缓存纸人库存，从缓存行扣纸人，零纸人不再触发全量扫描 |
+| 3. 纸人上限 | `features/emblem_cap.rs` + `inventory.rs` | 独立记录上限技能扫描状态，按需修正 `PlayerData+0x146` |
+| 4. 纸人替伤 | `features/paper_guard.rs` + `inventory.rs` | 替伤前实时扫描，确认扣血后重新扫描并扣除普通纸人 |
 | 5. 心流 | `features/flow.rs` | 完美弹反事件队列、层数/超时状态、架势返还 |
 | 6. 忍杀造纸 | `features/deathblow_paper.rs` + `inventory.rs` | 伤害钩子里识别忍杀（类型 5 / 伤害阈值），tick 里按上限加纸人 |
 
@@ -15,7 +15,7 @@
 
 - `game.rs`：游戏指针链、`UID`/`ItemID`、`set_slot`、`ID` trait。
 - `memory.rs`：上游风格的 `ReadProcessMemory` 探针与整块读取。
-- `inventory.rs`：一次遍历同时收集纸人库存和上限技能，按背包基址/菜单代际失效。
+- `inventory.rs`：每次操作独立扫描，纸人读写不保留背包行地址或数量。
 - `action.rs`：Sekiro action bitfields 和 input 三个 word 的读写助手。
 - `menu_probe.rs`：菜单状态后台缓存；普通读取不再每帧 `VirtualQuery`。
 
@@ -26,15 +26,15 @@
 
 ## 扫描策略
 
-- 普通路径：`inventory::ensure_fresh()` 只在背包基址或菜单代际变化时扫描。
-- 伤害路径：`inventory::ensure_fresh_for_damage()` 最多每 1 秒兜底刷新一次，用于发现世界拾取。
-- 扣纸人：`inventory::spend_emblems()` 只使用缓存行，不扫描。
-- 启动阶段：第一次可用背包只扫描一次；`Emblem` 和 `PaperGuard` 共享同一份快照。
+- 上限技能由 `Emblem` 独立维护。读档、角色或背包变化时立即扫描，1 秒后再查一次。关闭菜单或实时上限变化时立即扫描，正常战斗期间不再周期性扫描技能。上限增加即时生效。未扫到的技能再用游戏物品查询核对。降低上限前须完整读取背包、找到普通纸人行，且相同技能结果持续至少 1 秒。
+- 替伤通过 `read_paper_stock()` 读取当前库存。扣除时 `spend_emblems()` 重新定位、检查物品 ID 并回读数量。扫描失败就停止，避免扣错物品。
+- 忍杀奖励由 `add_emblems()` 按实时上限发放。写入后重新扫描核对数量，满额和写后未确认的奖励都不会重发。
+- 写入前背包暂不可读、白纸人行缺失、布局变化或上限无效时，在同一玩家的后续输入帧重试。每个奖励从识别起最多保留 500 毫秒，玩家对象消失或变化时丢弃。
 
 ## 帧路径优化（第二轮）
 
 - `ActionFrame` 每帧只从输入读取一次，统一计算 13 个 token（11 个普通键 + q/t）的 `held/pressed`；`ComboWindow` 和 `ProstheticState` 共用，不再各自维护一套边沿状态。
-- `InventorySnapshot` 增加无锁原子镜像：`Emblem::tick` 不再每帧获取库存互斥锁；伤害路径的纸人库存读取也走原子快照。
+- `Emblem::tick` 常规帧仅比较上限扫描条件。纸人增加和扣除使用同一把写锁，避免两次修改相互覆盖。
 - 未连接手柄时，`gilrs` 只每 500ms 探测一次重连，不再每帧泵 HID 事件。
 - Overlay renderer 初始化失败后设置 `RENDERER_FAILED`，避免每次 Present 重试 D3DCompile；`ResizeBuffers` 或打开 UI 时允许重试。
 - 伤害钩子缓存最近一次已校验的 `damage_info` 指针，避免连续受击重复做内存探针。
@@ -44,7 +44,7 @@
 - `DirectionBuffer` 移植上游摇杆阈值：`0.85` 普通、`0.4` 反向弹、`0.9` 旋转，并保留 neutral 状态，避免摇杆漂移产生伪方向边沿。
 - 键位表曾是 `ComboTable<K,T>`（arts/tools/tools3 三张 8-bit 索引固定数组）。第五轮已换成一张统一表，见下。
 - 忍具已装备在其他槽位时，优先调用原生 `set_equipped_prosthetic` 激活该槽，而不是交换背包行。
-- `game.rs` 统一 `resolve_pointer_chain`，并缓存 PlayerIns / SprjChrDataModule，菜单关闭时失效。
+- `game.rs` 统一 `resolve_pointer_chain`，每次重新解析 PlayerIns / SprjChrDataModule。
 - 启动阶段只读取/解析一次 `battle_instinct.cfg`，同一份文本传给 Emblem/Flow/PaperGuard。
 - 键位不再由 cfg 提供：唯一来源是 `battle_instinct_keybinds.json`（以及玩家切换到的其他 `battle_instinct_keybinds*.json`）；缺失时新建空 JSON。发布包自带一份默认键位 JSON，玩家改过键位后更新时不要覆盖它。
 - Overlay 缓存 swap-chain 尺寸和编译后的 shader bytecode，ResizeBuffers 重建 renderer 时不再重复 `D3DCompile`。
