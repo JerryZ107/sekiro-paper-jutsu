@@ -442,6 +442,9 @@ fn install_wndproc(hwnd: HWND) {
 
 unsafe extern "system" fn game_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let open = super::overlay_open();
+    if !open && super::native::enabled() && super::native::input(hwnd, msg, wparam, lparam) {
+        return LRESULT(0);
+    }
     match msg {
         WM_KEYDOWN => {
             let vk = wparam.0 as u32;

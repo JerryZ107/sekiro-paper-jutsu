@@ -1,6 +1,7 @@
 mod editor;
 mod game_overlay;
 mod i18n;
+mod native;
 mod overlay_render;
 mod paint_worker;
 mod render;
@@ -110,6 +111,11 @@ pub fn start(cfg_path: PathBuf) -> Result<()> {
 
     paint_worker::start()?;
     game_overlay::install()?;
+    if crate::skill_page::active() {
+        if let Err(error) = native::install() {
+            log::error!("skill-page: native editor disabled: {error:#}");
+        }
+    }
     log::warn!("ui: in-game overlay input/rendering ready");
     Ok(())
 }
@@ -206,6 +212,12 @@ pub(crate) fn on_key(hwnd: HWND, vk: u32) -> bool {
     }
 
     let menu_open = menu_probe::menu_open_cached() || menu_probe::menu_open();
+    // Only hand F back to the native skill tab after it registered our page.
+    if menu_open && vk == VK_F.0 as u32 && native::enabled()
+        && (native::picker_open() || game_menu::native_detail().is_some())
+    {
+        return false;
+    }
     if menu_open && (sidestep.is_some() || (vk == VK_F.0 as u32 && current_row_is_bind_target())) {
         if let Err(error) = open_overlay(hwnd, sidestep) {
             log::warn!("ui: cannot open key config: {error:#}");
@@ -420,6 +432,26 @@ enum ClickAction {
     CreateProfile,
 }
 
+fn modal_action(editor: &mut Editor, index: usize) -> ClickAction {
+    match editor.take_modal_action(index) {
+        Some(ModalAction::Dismiss) | None => ClickAction::None,
+        Some(ModalAction::SaveAndClose) => ClickAction::Save,
+        Some(ModalAction::DiscardAndClose) => ClickAction::Close,
+        Some(ModalAction::ApplyMode(mode)) => {
+            editor.apply_mode(mode);
+            ClickAction::None
+        }
+        Some(ModalAction::OverwriteAndSave(schemes)) => ClickAction::SaveSchemes(schemes, true),
+        Some(ModalAction::ResetAndClose) => ClickAction::ResetNow,
+        Some(ModalAction::DeleteSelectedScheme) => {
+            editor.delete_selected_scheme();
+            ClickAction::None
+        }
+        Some(ModalAction::ApplyProfile(name)) => ClickAction::ApplyProfile(name),
+        Some(ModalAction::DeleteProfile(name)) => ClickAction::DeleteProfile(name),
+    }
+}
+
 fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAction {
     let l = layout(editor, w, h);
 
@@ -427,23 +459,7 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
         if panel.contains(x, y) {
             for (index, button) in l.modal_buttons.iter().copied().enumerate() {
                 if button.contains(x, y) {
-                    return match editor.take_modal_action(index) {
-                        Some(ModalAction::Dismiss) | None => ClickAction::None,
-                        Some(ModalAction::SaveAndClose) => ClickAction::Save,
-                        Some(ModalAction::DiscardAndClose) => ClickAction::Close,
-                        Some(ModalAction::ApplyMode(mode)) => {
-                            editor.apply_mode(mode);
-                            ClickAction::None
-                        }
-                        Some(ModalAction::OverwriteAndSave(schemes)) => ClickAction::SaveSchemes(schemes, true),
-                        Some(ModalAction::ResetAndClose) => ClickAction::ResetNow,
-                        Some(ModalAction::DeleteSelectedScheme) => {
-                            editor.delete_selected_scheme();
-                            ClickAction::None
-                        }
-                        Some(ModalAction::ApplyProfile(name)) => ClickAction::ApplyProfile(name),
-                        Some(ModalAction::DeleteProfile(name)) => ClickAction::DeleteProfile(name),
-                    };
+                    return modal_action(editor,index);
                 }
             }
         }
@@ -491,7 +507,7 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
     }
     if l.profile_apply.contains(x, y) {
         let Some(name) = editor.selected_profile().map(ToOwned::to_owned) else {
-            editor.show_message(i18n::pick("还没有可应用的存档。", "There is no profile to apply yet."));
+            editor.show_message(i18n::pick("还没有可应用的方案。", "There is no profile to apply yet."));
             return ClickAction::None;
         };
         if editor.is_dirty() {
@@ -506,7 +522,7 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
     if l.profile_rename.contains(x, y) {
         let Some(name) = editor.selected_profile().map(ToOwned::to_owned) else {
             editor.show_message(i18n::pick(
-                "还没有可重命名的存档。",
+                "还没有可重命名的方案。",
                 "There is no profile to rename yet.",
             ));
             return ClickAction::None;
@@ -515,7 +531,7 @@ fn click_action(editor: &mut Editor, w: i32, h: i32, x: i32, y: i32) -> ClickAct
     }
     if l.profile_delete.contains(x, y) {
         let Some(name) = editor.selected_profile().map(ToOwned::to_owned) else {
-            editor.show_message(i18n::pick("还没有可删除的存档。", "There is no profile to delete yet."));
+            editor.show_message(i18n::pick("还没有可删除的方案。", "There is no profile to delete yet."));
             return ClickAction::None;
         };
         editor.show_delete_profile_confirm(&name);
@@ -591,6 +607,10 @@ fn handle_click(state: &mut UiState, x: i32, y: i32, w: i32, h: i32) {
         click_action(editor, w, h, x, y)
     };
 
+    apply_action(state, action);
+}
+
+fn apply_action(state: &mut UiState, action: ClickAction) {
     match action {
         ClickAction::None => {}
         ClickAction::Close => close_overlay(state),
@@ -620,7 +640,7 @@ fn save_editor(state: &mut UiState) {
         };
         if !editor.complete() {
             editor.show_message(i18n::pick(
-                "请先完成所有方案的键位配置",
+                "请先填完整每组键位",
                 "Complete every scheme before saving.",
             ));
             return;
@@ -747,7 +767,7 @@ fn apply_profile_action(state: &mut UiState, file: &str) {
             if let Some(editor) = state.editor.as_mut() {
                 editor.show_message(&format!(
                     "{}: {error:#}",
-                    i18n::pick("应用存档失败", "Apply profile failed")
+                    i18n::pick("应用方案失败", "Apply profile failed")
                 ));
             }
         }
@@ -777,42 +797,11 @@ fn reload_editor(state: &mut UiState) {
 }
 
 /// Create a new profile file from what the editor currently shows. The new
-/// file is selected but not switched to; `应用存档` does the switch.
+/// file is selected but not switched to; `应用方案` does the switch.
 fn create_profile_action(state: &mut UiState) {
     let Some(editor) = state.editor.as_mut() else {
         return;
     };
-    if !editor.complete() {
-        editor.show_message(i18n::pick(
-            "请先完成所有方案的键位配置",
-            "Complete every scheme before saving.",
-        ));
-        return;
-    }
-    if let Err(message) = editor.window_save_ms() {
-        editor.show_message(&message);
-        return;
-    }
-    let tool_lock_ms = match editor.tool_lock_save_value() {
-        Ok(value) => value,
-        Err(message) => {
-            editor.show_message(&message);
-            return;
-        }
-    };
-    let schemes = editor.all_keys();
-    if let Err(error) = editor.snapshot.validate_scheme_set(editor.uid, &schemes) {
-        let message = match error {
-            BindingValidationError::Occupied => i18n::pick(
-                "键位与其他技能/忍具冲突，请先调整后再新建存档。",
-                "Those keys are already used by another skill; adjust them first.",
-            )
-            .to_string(),
-            other => i18n::validation_error(other),
-        };
-        editor.show_message(&message);
-        return;
-    }
     let raw_name = editor.next_profile_name();
     let suffix = match bindings::sanitize_profile_name(&raw_name) {
         Ok(suffix) => suffix,
@@ -821,17 +810,7 @@ fn create_profile_action(state: &mut UiState) {
             return;
         }
     };
-    let windows = editor.window_save_value().unwrap_or(None);
-    let uid = editor.uid;
-    let snapshot = editor.snapshot.clone();
-
-    let result = bindings::save_ui_schemes(&state.cfg_path, &snapshot, uid, schemes, tool_lock_ms).and_then(|()| {
-        if let Some(windows) = windows {
-            bindings::save_combo_windows(&state.cfg_path, windows)?;
-        }
-        bindings::create_profile(&state.cfg_path, &suffix)
-    });
-
+    let result = bindings::create_profile(&state.cfg_path, &suffix);
     match result {
         Ok(file) => {
             let profiles = bindings::list_profiles(&state.cfg_path);
@@ -843,7 +822,6 @@ fn create_profile_action(state: &mut UiState) {
                 }
                 editor.clear_profile_name();
                 editor.deactivate_profile_name();
-                editor.mark_saved();
             }
             paint_worker::request_repaint();
             log::warn!("ui: created profile file={file}");
@@ -852,7 +830,7 @@ fn create_profile_action(state: &mut UiState) {
             if let Some(editor) = state.editor.as_mut() {
                 editor.show_message(&format!(
                     "{}: {error:#}",
-                    i18n::pick("新建存档失败", "Create profile failed")
+                    i18n::pick("新建方案失败", "Create profile failed")
                 ));
             }
         }
@@ -866,7 +844,7 @@ fn rename_profile_action(state: &mut UiState, file: &str) {
     let raw_name = editor.profile_name_text().trim().to_string();
     if raw_name.is_empty() {
         editor.show_message(i18n::pick(
-            "请先在「存档名」里输入新名称",
+            "请先在「方案名」里输入新名称",
             "Type a new name in the profile name field first.",
         ));
         return;
@@ -909,7 +887,7 @@ fn delete_profile_action(state: &mut UiState, file: &str) {
             if let Some(editor) = state.editor.as_mut() {
                 editor.show_message(&format!(
                     "{}: {error:#}",
-                    i18n::pick("删除存档失败", "Delete profile failed")
+                    i18n::pick("删除方案失败", "Delete profile failed")
                 ));
             }
         }
@@ -940,7 +918,7 @@ mod tests {
     use super::*;
     use crate::ui::editor::Editor;
 
-    fn conflict_state() -> (UiState, std::path::PathBuf) {
+    pub(super) fn conflict_state() -> (UiState, std::path::PathBuf) {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|value| value.as_nanos())

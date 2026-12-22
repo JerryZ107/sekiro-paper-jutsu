@@ -619,11 +619,11 @@ impl Editor {
             message: if i18n::is_en() {
                 format!("Switch to profile \"{label}\"? Unsaved key changes will be lost.")
             } else {
-                format!("切换到存档「{label}」？当前未保存的键位修改会丢失。")
+                format!("切换到方案「{label}」？当前未保存的键位修改会丢失。")
             },
             buttons: vec![
                 ModalButton {
-                    label: i18n::pick("应用存档", "Apply").into(),
+                    label: i18n::pick("应用方案", "Apply").into(),
                     action: ModalAction::ApplyProfile(name.to_string()),
                     style: ModalButtonStyle::Primary,
                 },
@@ -642,7 +642,7 @@ impl Editor {
             message: if i18n::is_en() {
                 format!("Delete profile \"{label}\"? The keybinds in the game stay unchanged.")
             } else {
-                format!("确定删除存档「{label}」吗？游戏内当前键位不会改变。")
+                format!("确定删除方案「{label}」吗？游戏内当前键位不会改变。")
             },
             buttons: vec![
                 ModalButton {
@@ -804,6 +804,9 @@ impl Editor {
             return;
         }
         self.selected_scheme_mut().slots.resize(mode.slot_count(), None);
+        if mode == BindingMode::Single && self.slots()[0].is_some_and(|k| !k.is_prosthetic()) {
+            self.selected_scheme_mut().slots[0] = None;
+        }
     }
 
     pub fn select_scheme(&mut self, index: usize) {
@@ -823,7 +826,7 @@ impl Editor {
             message: if i18n::is_en() {
                 format!("Delete the selected scheme \"{label}\"?")
             } else {
-                format!("确定删除选中的方案「{label}」吗？")
+                format!("确定删除选中的键位「{label}」吗？")
             },
             buttons: vec![
                 ModalButton {
@@ -852,6 +855,26 @@ impl Editor {
         } else if self.selected_index >= self.schemes.len() {
             self.selected_index = self.schemes.len() - 1;
         }
+    }
+
+    pub(super) fn replace_key(&mut self, index: usize, key: KeyToken) {
+        if index >= self.slots().len()
+            || (key.is_prosthetic() && (!self.has_tool_lock_setting() || index+1 != self.slots().len()))
+            || (self.slots().len()==1 && !key.is_prosthetic()) {
+            return;
+        }
+        let prior = self.slots()[index];
+        self.selected_scheme_mut().slots[index] = Some(key);
+        self.check_after_edit(index);
+        if self.slots()[index].is_none() {
+            self.selected_scheme_mut().slots[index] = prior;
+        }
+    }
+
+    pub(super) fn adjust_window(&mut self,index:usize,step:i32){
+        let Some(field)=self.windows.get_mut(index) else{return};
+        let Ok(ms)=field.parse_ms() else {self.show_message(&window_error());return};
+        field.text=format_window_ms((ms as i32+step*50).clamp(10,5000) as u32);
     }
 
     pub fn click_slot(&mut self, index: usize) {
@@ -957,7 +980,7 @@ impl Editor {
                     "The following keys are already used by \"{conflict_names}\".\nThe conflicting scheme(s) will be removed if you overwrite. Continue?"
                 )
             } else {
-                format!("当前键位已被「{conflict_names}」占用。\n覆盖后仅会清除冲突的方案，是否继续？")
+                format!("当前键位已被「{conflict_names}」占用。\n覆盖后仅会清除冲突的键位，是否继续？")
             },
             buttons: vec![
                 ModalButton {
@@ -1747,13 +1770,13 @@ mod tests {
         e.activate_window(0);
         e.push_window_char('0');
         assert!(e.is_dirty());
-        e.show_apply_profile_confirm("存档1");
+        e.show_apply_profile_confirm("方案1");
         let modal = e.modal.as_ref().unwrap();
         assert!(matches!(modal.buttons[0].action, ModalAction::ApplyProfile(_)));
         assert!(matches!(modal.buttons[1].action, ModalAction::Dismiss));
 
         e.modal = None;
-        e.show_delete_profile_confirm("存档1");
+        e.show_delete_profile_confirm("方案1");
         assert!(matches!(
             e.modal.as_ref().unwrap().buttons[0].action,
             ModalAction::DeleteProfile(_)
@@ -1817,7 +1840,7 @@ mod tests {
         e.click_slot(0);
         e.click_key(KeyToken::Interact);
         assert_eq!(e.slots(), &[None, Some(KeyToken::Attack)]);
-        assert_eq!(e.modal.as_ref().unwrap().message, "该技能内存在重复方案");
+        assert_eq!(e.modal.as_ref().unwrap().message, "该技能内存在重复键位");
     }
 
     #[test]

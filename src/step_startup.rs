@@ -82,7 +82,7 @@ fn prepare(game: &Path, stage: &Path) -> Result<()> {
 }
 
 // MoveFileW fails if a new mod appeared at the destination since preflight.
-fn move_new(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn move_new(src: &Path, dest: &Path) -> std::io::Result<()> {
     let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
     let (from, to) = (wide(src), wide(dest));
     // SAFETY: both paths are NUL-terminated and live for the call.

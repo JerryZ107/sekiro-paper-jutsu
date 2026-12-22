@@ -19,6 +19,9 @@ mod memory;
 mod menu_probe;
 mod notice;
 mod step_effect;
+mod skill_gfx;
+mod skill_layout;
+mod skill_page;
 mod step_startup;
 mod ui;
 mod window_focus_script;
@@ -94,6 +97,7 @@ extern "system" fn DllMain(hmodule: HMODULE, call_reason: u32, _reserved: *mut c
             let modengine_loaded = chainload(&dir_path);
             log::warn!("init: chainload done in {:?}", started.elapsed());
             if modengine_loaded {
+                skill_page::startup(&dir_path);
                 step_startup::after_chainload(&dir_path);
             }
             modify(&dir_path);

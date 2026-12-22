@@ -216,7 +216,7 @@ impl UiPainter {
         text(
             hdc,
             l.scheme_title,
-            i18n::pick("搓招方案", "Key schemes"),
+            i18n::pick("搓招键位", "Key schemes"),
             (16 * scale / 100).clamp(12, 23),
             MUTED,
             false,
@@ -249,7 +249,7 @@ impl UiPainter {
         text(
             hdc,
             l.add_scheme,
-            i18n::pick("添加方案", "Add scheme"),
+            i18n::pick("添加键位", "Add scheme"),
             (15 * scale / 100).clamp(12, 22),
             TEXT,
             true,
@@ -261,7 +261,7 @@ impl UiPainter {
         text(
             hdc,
             l.delete_scheme,
-            i18n::pick("删除选中方案", "Delete selected"),
+            i18n::pick("删除选中键位", "Delete selected"),
             (15 * scale / 100).clamp(12, 22),
             TEXT,
             true,
@@ -413,7 +413,7 @@ impl UiPainter {
         text(
             hdc,
             l.profile_title,
-            i18n::pick("存档：", "Profile:"),
+            i18n::pick("方案：", "Profile:"),
             (16 * scale / 100).clamp(12, 24),
             MUTED,
             false,
@@ -438,7 +438,7 @@ impl UiPainter {
                 format!("{} · {}", Editor::profile_label(file), i18n::pick("当前", "active"))
             }
             Some(file) => Editor::profile_label(file),
-            None => i18n::pick("（无存档）", "(no profile)").to_string(),
+            None => i18n::pick("（无方案）", "(no profile)").to_string(),
         };
         text(
             hdc,
@@ -468,7 +468,7 @@ impl UiPainter {
         small_button(
             hdc,
             l.profile_apply,
-            i18n::pick("应用存档", "Apply"),
+            i18n::pick("应用方案", "Apply"),
             scale,
             if selected.is_some() { GREEN } else { DISABLED_BG },
             if selected.is_some() { TEXT } else { DISABLED_TEXT },
@@ -476,7 +476,7 @@ impl UiPainter {
         text(
             hdc,
             l.profile_name_label,
-            i18n::pick("存档名：", "Name:"),
+            i18n::pick("方案名：", "Name:"),
             (16 * scale / 100).clamp(12, 24),
             MUTED,
             false,
@@ -521,7 +521,7 @@ impl UiPainter {
             false,
             false,
         );
-        small_button(hdc, l.profile_new, i18n::pick("新建存档", "New"), scale, GREEN, TEXT);
+        small_button(hdc, l.profile_new, i18n::pick("新建方案", "New"), scale, GREEN, TEXT);
         small_button(
             hdc,
             l.profile_rename,
@@ -533,7 +533,7 @@ impl UiPainter {
         small_button(
             hdc,
             l.profile_delete,
-            i18n::pick("删除存档", "Delete"),
+            i18n::pick("删除方案", "Delete"),
             scale,
             if selected.is_some() { RED } else { DISABLED_BG },
             if selected.is_some() { TEXT } else { DISABLED_TEXT },
@@ -546,7 +546,7 @@ impl UiPainter {
             hdc,
             l.footnote,
             i18n::pick(
-                "点击方案切换；添加/删除只修改本技能方案，保存后全部生效。重置会清空全部触发键位。",
+                "点击键位切换；添加/删除只修改本技能键位，保存后全部生效。重置会清空全部触发键位。",
                 "Click a scheme to select it. Add/delete edits this skill only; save applies all schemes. Reset clears every trigger.",
             ),
             (12 * scale / 100).clamp(10, 18),

@@ -157,14 +157,6 @@ fn selected_inventory_item() -> Option<MenuSelection> {
     let raw_uid = read_u32(row + INVENTORY_ITEM_UID_OFFSET)?;
     let category = read_u32(row + ROW_CATEGORY_OFFSET).unwrap_or(0);
     let selection = decode_inventory_item(raw_uid, category)?;
-    log::warn!(
-        "menu: inventory category={} item={} row={:#x} uid={} category={}",
-        category_index,
-        item_index,
-        row,
-        selection.uid,
-        selection.category
-    );
     Some(selection)
 }
 
@@ -193,6 +185,139 @@ fn current_page_component() -> Option<usize> {
     read_usize(dialog + 0x1248 + raw_tab.checked_mul(mem::size_of::<usize>())?)
 }
 
+// Sekiro 1.06 skill page: the pause-menu next-page callback at RVA
+// 0xCEE133 follows dialog + 0x1258, then the detail object at +0x19D8.
+pub(crate) fn skill_detail() -> Option<(usize, u32, u32)> {
+    if active_tab()? != SKILL_PAGE_TYPE {
+        return None;
+    }
+    let dialog = MAIN_MENU_DIALOG_POINTER.load(Ordering::Acquire);
+    let page = read_usize(dialog.checked_add(MAIN_MENU_SKILL_PAGE_OFFSET)?)?;
+    let counts = page.checked_add(0x19d8 + 0x910)?;
+    counts.checked_add(16)?;
+    Some((read_usize(counts)?, read_u32(counts + 8)?, read_u32(counts + 12)?))
+}
+
+// Equipment grid IDs come from the menu's 12-entry slot directory.
+// Only the even tool slots and the combat-art slot have binding targets.
+fn equipped(index: u32, uid: u32) -> Option<MenuSelection> {
+    let valid = match index {
+        0 | 2 | 4 => (PROSTHETIC_UID_MIN..=PROSTHETIC_UID_MAX).contains(&uid),
+        5 => (COMBAT_ART_UID_MIN..=COMBAT_ART_UID_MAX).contains(&uid),
+        _ => false,
+    };
+    valid.then_some(MenuSelection { uid, category: 5 })
+}
+
+fn equipment_uid(page: usize, index: u32) -> Option<u32> {
+    if index >= 12 {
+        return None;
+    }
+    let row = read_usize(page + PARAM_OFFSET)?.checked_add(0x800 + index as usize * 0xc8)?;
+    read_u32(row)
+}
+
+pub(crate) struct Detail {
+    pub dialog: usize,
+    pub address: usize,
+    pub indices: (u32, u32),
+    pub available: bool,
+    pub index: u32,
+}
+
+pub(crate) fn picker_dialog() -> Option<usize> {
+    if active_tab()? != 0 {
+        return None;
+    }
+    let owner = current_page_component()?;
+    let dialog = read_usize(owner.checked_add(0x48)?)?;
+    (read_usize(dialog)? == 0x142acd5f0).then_some(dialog)
+}
+
+// EquipWeaponSelect::Update (CE6940) calls CAA730 -> CF8F70 -> CF8A50.
+// The highlighted list row can differ from the item installed in the slot.
+pub(crate) fn picker_detail(dialog: usize) -> Option<Detail> {
+    if read_usize(dialog)? != 0x142acd5f0 {
+        return None;
+    }
+    let list = read_usize(dialog.checked_add(0x2830)?)?;
+    let index = read_u32(list.checked_add(0xb0 + GRID_SELECTED_INDEX_OFFSET)?)?;
+    let rows = read_usize(list.checked_add(0x788)?)?;
+    let start = read_usize(rows.checked_add(0x18)?)?;
+    let end = read_usize(rows.checked_add(0x20)?)?;
+    let row = picker_row(start, end, index)?;
+    let uid = read_u32(row + 0x40)?;
+    let flags = read_u32(dialog + 0x284c)?;
+    let art = flags >> 24 != 0;
+    let address = dialog.checked_add(if art { 0x3b80 } else { 0x28c0 })?;
+    if read_usize(address + 0x910)? != 3 {
+        return None;
+    }
+    let available = if art {
+        (COMBAT_ART_UID_MIN..=COMBAT_ART_UID_MAX).contains(&uid)
+    } else {
+        flags & 0xff00 != 0 && flags & 0xff0000 != 0 && (PROSTHETIC_UID_MIN..=PROSTHETIC_UID_MAX).contains(&uid)
+    };
+    Some(Detail {
+        dialog,
+        address,
+        indices: (index, uid),
+        available,
+        index: read_u32(address + 0x91c)?,
+    })
+}
+
+fn picker_row(start: usize, end: usize, index: u32) -> Option<usize> {
+    let bytes = end.checked_sub(start)?;
+    if start == 0 || bytes % 0xb8 != 0 || index as usize >= bytes / 0xb8 {
+        return None;
+    }
+    start.checked_add(index as usize * 0xb8)
+}
+
+pub(crate) fn native_detail() -> Option<Detail> {
+    let dialog = MAIN_MENU_DIALOG_POINTER.load(Ordering::Acquire);
+    let tab = active_tab()?;
+    let page = current_page_component()?;
+    let item = read_u32(page + MAIN_MENU_TAB_GRID_OFFSET + GRID_SELECTED_INDEX_OFFSET)?;
+    let (offset, indices, available) = match tab {
+        0 => {
+            let uid = equipment_uid(page, item)?;
+            (
+                if matches!(item, 5 | 11) { 0x2458 } else { 0x1198 },
+                (item, uid),
+                equipped(item, uid).is_some(),
+            )
+        }
+        INVENTORY_PAGE_TYPE => {
+            let cat = read_u32(page + INVENTORY_CATEGORY_GRID_OFFSET + GRID_SELECTED_INDEX_OFFSET)?;
+            let valid =
+                selected_inventory_item().is_some_and(|s| (PROSTHETIC_UID_MIN..=PROSTHETIC_UID_MAX).contains(&s.uid));
+            (0x1198, (cat, item), valid)
+        }
+        SKILL_PAGE_TYPE => (
+            0x19d8,
+            (
+                read_u32(page + SKILL_CATEGORY_GRID_OFFSET + GRID_SELECTED_INDEX_OFFSET)?,
+                item,
+            ),
+            true,
+        ),
+        _ => return None,
+    };
+    let address = page.checked_add(offset)?;
+    if read_usize(address + 0x910)? != 3 || !matches!(read_u32(address + 0x918)?, 1..=3) {
+        return None;
+    }
+    Some(Detail {
+        dialog,
+        address,
+        indices,
+        available,
+        index: read_u32(address + 0x91c)?,
+    })
+}
+
 fn active_tab() -> Option<u32> {
     let dialog = MAIN_MENU_DIALOG_POINTER.load(Ordering::Acquire);
     if dialog == 0 {
@@ -219,6 +344,11 @@ pub fn current_selection() -> Option<MenuSelection> {
     // types: a stale skill row on the inventory page was what made every
     // prosthetic display a combat-art name.
     let selection = match page_type {
+        Some(0) => {
+            let page = current_page_component()?;
+            let index = read_u32(page + MAIN_MENU_TAB_GRID_OFFSET + GRID_SELECTED_INDEX_OFFSET)?;
+            equipped(index, equipment_uid(page, index)?)
+        }
         Some(SKILL_PAGE_TYPE) => selected_skill_item(),
         Some(INVENTORY_PAGE_TYPE) => selected_inventory_item(),
         _ => None,
@@ -432,6 +562,48 @@ mod tests {
             let selected = resolve_skill_row(0, row.as_ptr() as usize).unwrap();
             assert_eq!(selected.uid, uid);
             assert!(crate::bindings::category_for_uid(selected.uid).is_some());
+        }
+    }
+
+    #[test]
+    fn picker_uses_highlight_instead_of_equipped_item() {
+        let mut dialog = vec![0usize; 0x4600 / 8];
+        let mut list = vec![0usize; 0x800 / 8];
+        let mut vector = [0usize; 5];
+        let mut rows = vec![0u32; 6 * 0xb8 / 4];
+        vector[3] = rows.as_ptr() as usize;
+        vector[4] = vector[3] + rows.len() * 4;
+        list[0x788 / 8] = vector.as_ptr() as usize;
+        dialog[0] = 0x142acd5f0;
+        dialog[0x2830 / 8] = list.as_ptr() as usize;
+        for (art, index, uid, offset) in [(false, 3usize, 71000u32, 0x28c0usize), (true, 1, 5200, 0x3b80)] {
+            list[0x1a0 / 8] = index << 32;
+            rows[(index * 0xb8 + 0x40) / 4] = uid;
+            dialog[0x2848 / 8] = (if art { 0x01010101usize } else { 0x00010101 }) << 32;
+            dialog[(offset + 0x910) / 8] = 3;
+            dialog[(offset + 0x918) / 8] = 2 << 32 | 3;
+            let base = dialog.as_ptr() as usize;
+            let d = picker_detail(base).unwrap();
+            assert_eq!(d.indices, (index as u32, uid));
+            assert_eq!(d.address, base + offset);
+            assert!(d.available && d.index == 2);
+            rows[(index * 0xb8 + 0x40) / 4] = u32::MAX;
+            assert!(!picker_detail(base).unwrap().available);
+        }
+    }
+    #[test]
+    fn picker_rows_follow_highlight_and_reject_invalid_ranges() {
+        assert_eq!(picker_row(0x1000, 0x1000 + 6 * 0xb8, 3), Some(0x1000 + 3 * 0xb8));
+        for (end, index) in [(0x1000, 0), (0x1001, 0), (0x0fff, 0), (0x10b8, 1), (0x10b8, u32::MAX)] {
+            assert_eq!(picker_row(0x1000, end, index), None);
+        }
+    }
+    #[test]
+    fn equipment_targets_exclude_items_and_empty_slots() {
+        for i in 0..12 {
+            assert_eq!(equipped(i, 70000).is_some(), matches!(i, 0 | 2 | 4));
+            assert_eq!(equipped(i, 5100).is_some(), i == 5);
+            assert!(equipped(i, u32::MAX).is_none());
         }
     }
 

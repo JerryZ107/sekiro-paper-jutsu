@@ -51,8 +51,16 @@ pub fn start_menu_monitor() {
         let result = thread::Builder::new()
             .name("battle-instinct-menu-probe".into())
             .spawn(|| {
+                let mut previous_page = None;
                 loop {
                     let open = menu_open();
+                    if crate::skill_page::active() {
+                        let page = open.then(crate::game_menu::skill_detail).flatten();
+                        if previous_page != page {
+                            log::info!("skill-page: (registered, effective, index) = {page:?}");
+                            previous_page = page;
+                        }
+                    }
                     let was_open = MENU_WAS_OPEN.swap(open, Ordering::AcqRel);
                     MENU_OPEN_CACHED.store(open, Ordering::Release);
                     if was_open && !open {
