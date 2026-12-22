@@ -20,6 +20,9 @@
 672000	5600
 673000	6100
 674000	7700
+# Non-equippable Ashina steps use BI binding IDs instead of acquireWeaponId.
+675000	9901
+676000	9902
 701000	70100
 702000	70200
 703000	70300

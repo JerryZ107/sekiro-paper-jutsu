@@ -118,7 +118,7 @@ fn current_row_is_bind_target() -> bool {
     game_menu::current_selection().is_some_and(|selection| bindings::category_for_uid(selection.uid).is_some())
 }
 
-// Innate arts have no inventory row, so each shortcut selects its own UID.
+// Both shortcuts use the same binding IDs as the native menu.
 fn sidestep_uid(vk: u32) -> Option<u32> {
     if vk == VK_F6.0 as u32 {
         Some(crate::config::ASHINA_SIDESTEP)
@@ -131,7 +131,7 @@ fn sidestep_uid(vk: u32) -> Option<u32> {
 
 /// Called from the game's WndProc. Returns true if the message was consumed.
 pub(crate) fn on_key(hwnd: HWND, vk: u32) -> bool {
-    let sidestep = sidestep_uid(vk);
+    let sidestep = sidestep_uid(vk).filter(|_| crate::inventory::sidesteps_available());
     if overlay_open() {
         {
             let mut state = lock_state();
@@ -361,6 +361,11 @@ fn open_editor(cfg_path: &std::path::Path, sidestep: Option<u32>) -> Result<Opti
         return Ok(None);
     }
     let uid = selection.uid;
+    if matches!(uid, crate::config::ASHINA_SIDESTEP | crate::config::ASHINA_RIGHT_SIDESTEP)
+        && !crate::inventory::sidesteps_available()
+    {
+        return Ok(None);
+    }
     let Some(mut editor) = Editor::new(uid, snapshot) else {
         return Ok(None);
     };

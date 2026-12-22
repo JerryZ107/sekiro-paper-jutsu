@@ -13,6 +13,27 @@ pub const SCAN_LEN: usize = 0x2000;
 const FALLBACK_SCAN_LEN: usize = 0x1000;
 pub const MAX_EMBLEM_ROWS: usize = 8;
 
+const GOODS: u32 = 0x4000_0000;
+const ASHINA_TEXT: u32 = GOODS | 2922;
+
+/// Only the optional native skills package requires the book. Cache the
+/// installation mode, never the character's ownership across loads.
+pub fn sidesteps_available() -> bool {
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let native = NATIVE.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("mods/event/bi-ashina-book.flag")))
+            .is_some_and(|path| path.is_file())
+    });
+    if !native {
+        return true;
+    }
+    let Some(base) = game::inventory_base() else {
+        return false;
+    };
+    scan(base).is_some_and(|snapshot| snapshot.ashina_text && game::inventory_base() == Some(base))
+}
 pub const NORMAL_EMBLEM_GOODS_ID: u32 = 1000;
 pub const TEMP_EMBLEM_GOODS_ID: u32 = 1001;
 
@@ -25,6 +46,7 @@ pub struct InventorySnapshot {
     pub base: usize,
     pub scan_len: usize,
     pub cap_skills: [bool; 5],
+    pub ashina_text: bool,
     pub temp: u16,
     pub normal: u16,
     pub temp_rows: [(usize, u16); MAX_EMBLEM_ROWS],
@@ -67,9 +89,11 @@ fn scan_at(base: usize, bytes: &[u8]) -> InventorySnapshot {
     };
 
     for off in (0..bytes.len()).step_by(ENTRY_SIZE) {
-        let item_id = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().expect("inventory item id")) & 0x00ff_ffff;
+        let packed = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().expect("inventory item id"));
+        let item_id = packed & 0x00ff_ffff;
         let quantity = u16::from_le_bytes(bytes[off + 8..off + 10].try_into().expect("inventory quantity"));
 
+        snapshot.ashina_text |= packed == ASHINA_TEXT && quantity > 0;
         if let Some(slot) = CAP_SKILL_ITEM_IDS.iter().position(|&id| id == item_id) {
             snapshot.cap_skills[slot] = true;
         }
@@ -267,6 +291,19 @@ pub fn spend_emblems(cost: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ashina_text_tracks_current_save_even_when_inventory_address_is_reused() {
+        let mut row = [0u8; ENTRY_SIZE];
+        row[4..8].copy_from_slice(&ASHINA_TEXT.to_le_bytes());
+        assert!(!scan_at(123, &row).ashina_text);
+        row[8] = 1;
+        assert!(scan_at(123, &row).ashina_text);
+        for other in [2922, GOODS | 2921, GOODS | 2923, 675000, 676000] {
+            row[4..8].copy_from_slice(&other.to_le_bytes());
+            assert!(!scan_at(123, &row).ashina_text);
+        }
+    }
 
     #[test]
     fn one_pass_collects_cap_skills_and_paper_rows() {

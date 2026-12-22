@@ -342,7 +342,7 @@ fn selected_skill_from_page_descriptor(skill_page: usize) -> Option<MenuSelectio
 /// Resolves a highlighted skill row to the exact release anchor.
 ///
 /// The row's +0x40 field is the SkillParam `virtualWeaponId`. It is resolved
-/// through the generated `SkillParam` map to `acquireWeaponId`; that UID is the
+/// through the map to `acquireWeaponId` or an innate step binding ID. That UID is the
 /// same value the existing combo/release code consumes. If the row already
 /// contains a true UID it is accepted directly. No record-array backtracking,
 /// display-name matching or category heuristic is used here.
@@ -419,6 +419,20 @@ mod tests {
         assert!(is_plausible_menu_uid(70500));
         assert!(!is_plausible_menu_uid(410100));
         assert!(!is_plausible_menu_uid(210000));
+    }
+
+    #[test]
+    fn native_sidestep_rows_open_the_existing_bindings() {
+        for (display, uid) in [
+            (675000u32, crate::config::ASHINA_SIDESTEP),
+            (676000, crate::config::ASHINA_RIGHT_SIDESTEP),
+        ] {
+            let mut row = [0u32; 32];
+            row[0x40 / 4] = display;
+            let selected = resolve_skill_row(0, row.as_ptr() as usize).unwrap();
+            assert_eq!(selected.uid, uid);
+            assert!(crate::bindings::category_for_uid(selected.uid).is_some());
+        }
     }
 
     #[test]

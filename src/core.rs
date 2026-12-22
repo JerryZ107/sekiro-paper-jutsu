@@ -411,6 +411,7 @@ impl Mod {
         if let Some(key) = matched_key {
             match self.config.resolve(key) {
                 Some(Release::Art(uid)) => completed_art = Some((uid, ArtCombo::from_packed(key))),
+                Some(Release::Sidestep(_)) if !crate::inventory::sidesteps_available() => {}
                 Some(Release::Sidestep(side)) => {
                     sidestep = Some((side, ArtCombo::from_packed(key)));
                     self.combat_art.clear_fire();
