@@ -109,9 +109,19 @@ static class AppendSteps
                 added = true;
             }
         } else {
-            const string suffix = @"Behaviors\c0000.hkx";
-            var changed = Member(b, suffix);
-            var graph = AppendGraph(changed.Bytes.ToArray(), Member(donor, suffix).Bytes.ToArray());
+            const string binarySuffix = @"\Behaviors\c0000.hkx", xmlSuffix = @"\Behaviors\c0000.xml";
+            var graphs = b.Files.Where(f => f.Name.EndsWith(binarySuffix, StringComparison.OrdinalIgnoreCase)
+                || f.Name.EndsWith(xmlSuffix, StringComparison.OrdinalIgnoreCase)).ToList();
+            Require(graphs.Count == 1, "Unsupported behavior graph: expected one Behaviors\\c0000.hkx or Behaviors\\c0000.xml");
+            var changed = graphs[0];
+            byte[] graph;
+            if (changed.Name.EndsWith(xmlSuffix, StringComparison.OrdinalIgnoreCase)) {
+                // Resurrection-style graphs are editable Havok XML. Append semantically
+                // to that text instead of demanding the vanilla binary HKX layout.
+                graph = BehaviorXml.Append(changed.Bytes.ToArray());
+            } else {
+                graph = AppendGraph(changed.Bytes.ToArray(), Member(donor, @"Behaviors\c0000.hkx").Bytes.ToArray());
+            }
             added = !graph.AsSpan().SequenceEqual(changed.Bytes.Span);
             changed.Bytes = graph;
         }

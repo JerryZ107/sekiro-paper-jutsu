@@ -17,6 +17,8 @@ mod load_console;
 mod logger;
 mod memory;
 mod menu_probe;
+mod notice;
+mod step_effect;
 mod step_startup;
 mod ui;
 mod window_focus_script;

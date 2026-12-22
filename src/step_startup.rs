@@ -179,10 +179,16 @@ fn run(game: &Path) {
     }
     let start = Instant::now();
     match install(game) {
-        Ok(n) => log::warn!("sidestep: ready, {n} changes in {:?}", start.elapsed()),
+        Ok(n) => {
+            log::warn!("sidestep: ready, {n} changes in {:?}", start.elapsed());
+            if n > 0 {
+                crate::step_effect::verify_after_late_write();
+            }
+        }
         Err(e) => {
             log::error!("sidestep: {e:#}");
             crate::load_console::print_line("侧身未自动追加，请检查 battle_instinct_step.log");
+            crate::notice::sidestep_append_failed(&format!("{e:#}"));
         }
     }
 }
