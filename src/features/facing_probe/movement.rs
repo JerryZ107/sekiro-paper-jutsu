@@ -4,7 +4,7 @@
 use super::{game, hook_util, wrap_pi};
 use anyhow::{Result, ensure};
 use std::sync::{
-    Mutex, OnceLock,
+    OnceLock,
     atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
@@ -26,18 +26,7 @@ const HEIGHT_PREFIX: &[u8] = &[
 ];
 
 #[repr(C, align(16))]
-#[derive(Clone, Copy)]
 struct Point([f32; 4]);
-
-struct Anchor {
-    owner: usize,
-    camera: usize,
-    yaw: f32,
-    point: Point,
-    last: Point,
-}
-
-static ANCHOR: Mutex<Option<Anchor>> = Mutex::new(None);
 
 type Free = unsafe extern "system" fn(*mut u8, f32, *mut u8, *mut u8);
 type Aim = unsafe extern "system" fn(*mut u8, f32, *mut u8, *mut u8, *const Point, u8);
@@ -75,16 +64,6 @@ pub fn install() -> Result<()> {
 pub fn disarm() {
     PLAYER.store(0, Ordering::Release);
     STEP_PENDING.store(0, Ordering::Release);
-    // Keep the world point across neutral input, but never across a real lock.
-    let mut anchor = ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(a) = anchor.as_ref() {
-        let valid = game::player_ins().is_some_and(|p| {
-            p as usize == a.owner && unsafe { *p.add(0x1070) == 0 }
-        });
-        if !valid || a.camera != super::CAMERA.load(Ordering::Acquire) || crate::ui::overlay_open() {
-            *anchor = None;
-        }
-    }
 }
 
 pub fn input(allowed: bool, held: u16, dodge: bool) -> bool {
@@ -119,36 +98,6 @@ fn virtual_point(origin: Point, height: f32, camera: f32) -> Option<Point> {
     goal.0.iter().all(|v| v.is_finite()).then_some(goal)
 }
 
-fn fixed_target(
-    state: &mut Option<Anchor>, owner: usize, camera: usize, origin: Point, height: f32, yaw: f32,
-) -> Option<(Point, f32)> {
-    if !yaw.is_finite() || !height.is_finite() || !origin.0.iter().all(|v| v.is_finite()) {
-        *state = None;
-        return None;
-    }
-    let [x, y, z, _] = origin.0;
-    // Compare against the angle at placement so slow turns accumulate.
-    // Replant before crossing the centre or after a teleport.
-    if let Some(a) = state {
-        let dx = a.point.0[0] - x;
-        let dz = a.point.0[2] - z;
-        let [lx, ly, lz, _] = a.last.0;
-        if a.owner == owner && a.camera == camera
-            && wrap_pi(yaw - a.yaw).abs() < 0.25_f32.to_radians()
-            && (lx - x).hypot(lz - z) < 5.0 && (ly - y).abs() < 5.0
-            && dx.hypot(dz) > 1.0
-            && dx * (a.point.0[0] - lx) + dz * (a.point.0[2] - lz) > 0.0
-        {
-            a.last = origin;
-            return Some((a.point, dx.atan2(dz)));
-        }
-    }
-    *state = None;
-    let point = virtual_point(origin, height, yaw)?;
-    *state = Some(Anchor { owner, camera, yaw, point, last: origin });
-    Some((point, yaw))
-}
-
 fn eligible(armed: usize, owner: usize, locked: bool, free: bool) -> bool {
     armed != 0 && armed == owner && !locked && free
 }
@@ -178,24 +127,22 @@ unsafe fn target(ctrl: *mut u8) -> Option<(Point, f32, Option<f32>)> {
         let height = std::mem::transmute::<usize, Height>(HEIGHT);
         let mut origin = Point([0.; 4]);
         position(ctrl, &mut origin);
-        let h = height(player);
-        let (point, bearing) = fixed_target(
-            &mut ANCHOR.lock().unwrap_or_else(|e| e.into_inner()), armed, camera, origin, h, yaw,
-        )?;
-        // Snap toward the same world point used by native aim.
+        let point = virtual_point(origin, height(player), yaw)?;
+        // Consume only on this player's free-movement pass. Both the target
+        // and the yaw use the same camera sample, with no multi-frame hold.
         let before = if STEP_PENDING
             .compare_exchange(armed, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             let slot = physics.add(game::PHYSICS_ROTATION_OFFSET + 4).cast::<f32>();
             let previous = slot.read_unaligned();
-            let facing = step_yaw(previous, bearing)?;
+            let facing = step_yaw(previous, yaw)?;
             slot.write_unaligned(facing);
             Some(wrap_pi(facing - previous))
         } else {
             None
         };
-        Some((point, bearing, before))
+        Some((point, yaw, before))
     }
 }
 
@@ -205,7 +152,7 @@ unsafe fn target(ctrl: *mut u8) -> Option<(Point, f32, Option<f32>)> {
 unsafe extern "system" fn detour(man: *mut u8, dt: f32, ctrl: *mut u8, pad: *mut u8) {
     let Some(original) = ORIGINAL.get() else { return };
     unsafe {
-        let Some((point, bearing, before)) = target(ctrl) else {
+        let Some((point, yaw, before)) = target(ctrl) else {
             return original(man, dt, ctrl, pad);
         };
         let aim = std::mem::transmute::<usize, Aim>(AIM);
@@ -220,14 +167,14 @@ unsafe extern "system" fn detour(man: *mut u8, dt: f32, ctrl: *mut u8, pad: *mut
                     read(0x24).to_degrees()
                 );
             }
-            let error = wrap_pi(read(0x44) - bearing - std::f32::consts::PI);
+            let error = wrap_pi(read(0x44) - yaw - std::f32::consts::PI);
             log::info!(
-                "MOVE_V7 virtual={n} aim_error={:.2} turn={:.1} move_angle={:.1} move=({:.2},{:.2}) anchor=({:.2},{:.2},{:.2}) bearing={:.1}",
+                "MOVE_V7 virtual={n} aim_error={:.2} turn={:.1} move_angle={:.1} move=({:.2},{:.2})",
                 error.to_degrees(),
                 read(0x24).to_degrees(),
                 read(0x43c).to_degrees(),
                 read(0x10),
-                read(0x18), point.0[0], point.0[1], point.0[2], bearing.to_degrees()
+                read(0x18)
             );
         }
     }
@@ -238,36 +185,7 @@ mod tests {
     use super::*;
     use std::f32::consts::{FRAC_PI_2, PI};
     #[test]
-    fn strafe_keeps_world_point_and_step_faces_it() {
-        let mut state = None;
-        let origin = Point([0., 0., 0., 1.]);
-        let (point, _) = fixed_target(&mut state, 1, 2, origin, 1.6, 0.).unwrap();
-        let moved = Point([3., 0.3, 0., 1.]);
-        let (same, bearing) = fixed_target(&mut state, 1, 2, moved, 1.6, 0.001).unwrap();
-        assert_eq!(same.0, point.0);
-        assert!((bearing - (-3_f32).atan2(10.)).abs() < 1e-5);
-        assert!(wrap_pi(step_yaw(0., bearing).unwrap() - bearing - PI).abs() < 1e-5);
-        let (turned, _) = fixed_target(&mut state, 1, 2, moved, 1.6, FRAC_PI_2).unwrap();
-        assert!((turned.0[0] - 13.).abs() < 1e-5);
-    }
-
-    #[test]
-    fn replant_on_crossing_owner_camera_or_teleport() {
-        for (owner, camera, z) in [(1,2,9.5), (1,2,11.5), (3,2,7.), (1,3,7.), (1,2,50.)] {
-            let mut state = None;
-            let at = |v| Point([0., 0., v, 1.]);
-            for v in [0., 4., 8.] {
-                assert_eq!(fixed_target(&mut state, 1, 2, at(v), 1., 0.).unwrap().0.0[2], 10.);
-            }
-            let (point, _) = fixed_target(&mut state, owner, camera, at(z), 1., 0.).unwrap();
-            assert_eq!(point.0[2], z + 10.);
-            assert!(fixed_target(&mut state, owner, camera, at(z), 1., f32::NAN).is_none());
-            assert!(state.is_none());
-        }
-    }
-
-    #[test]
-    fn step_snap_uses_latest_bearing_even_across_wrap() {
+    fn step_snap_uses_latest_camera_even_across_wrap() {
         for camera in [-PI, -0.01, 0.01, PI, FRAC_PI_2] {
             let yaw = step_yaw(-2.4, camera).unwrap();
             assert!(wrap_pi(yaw - camera - PI).abs() < 1e-5);
