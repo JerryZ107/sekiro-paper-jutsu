@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::{
@@ -58,11 +59,7 @@ pub struct Mod {
     cfg_path: PathBuf,
     config: Config,
     base_config: Config,
-    availability_signature: Option<u64>,
-    /// Last pause-menu close observed by this instance. Availability changes
-    /// (learned combat arts, picked-up prosthetics) happen through the menu, so
-    /// this edge is the only periodic reason to re-check the inventory.
-    availability_menu_generation: u64,
+    availability: Availability,
     /// Sorted, deduplicated UIDs to check. Rebuilt only when the base config
     /// changes instead of allocating/sorting on every availability refresh.
     availability_uids: Vec<UID>,
@@ -77,6 +74,7 @@ pub struct Mod {
     realign: RealignCfg,
     /// Frames left before the realign is allowed again after a direction input.
     realign_cooldown: u16,
+    step_input: StepInput,
     /// Synthetic W owned by the pre-turn experiment. While `remaining` is
     /// nonzero, combo direction detection ignores this W.
     pretend_w_down: bool,
@@ -97,6 +95,10 @@ pub struct Mod {
 }
 
 impl Mod {
+    pub fn movement_realign_enabled(&self) -> bool {
+        self.realign.moving
+    }
+
     pub fn new(path: impl AsRef<Path>) -> anyhow::Result<Mod> {
         let cfg_path = path.as_ref().to_path_buf();
         let no_gamepad = cfg_path
@@ -117,8 +119,7 @@ impl Mod {
             cfg_path: cfg_path.clone(),
             config,
             base_config,
-            availability_signature: None,
-            availability_menu_generation: menu_probe::menu_close_generation(),
+            availability: Availability::default(),
             availability_uids,
             emblem,
             flow,
@@ -138,6 +139,7 @@ impl Mod {
             disable_block: false,
             realign: realign_cfg_from_text(&cfg_text),
             realign_cooldown: 0,
+            step_input: StepInput::default(),
             pretend_w_down: false,
             pretend_w_remaining: 0,
             pretend_w_release_after_frame: false,
@@ -155,27 +157,29 @@ impl Mod {
     }
 
     fn refresh_available_bindings(&mut self, force: bool) {
-        // Do not call the game's native inventory lookup on a timer. A menu
-        // close is the point where learned arts / newly acquired tools can
-        // change; until then the previous snapshot is still valid.
-        let menu_generation = menu_probe::menu_close_generation();
-        if !force && self.availability_signature.is_some() && self.availability_menu_generation == menu_generation {
-            return;
+        if force {
+            self.availability = Availability::default();
         }
-        self.availability_menu_generation = menu_generation;
-
-        let Some(signature) = availability_signature(&self.availability_uids) else {
-            // Inventory is not ready yet (loading screen). Keep retrying, but
-            // the failure path is only a handful of pointer reads.
+        let now = Instant::now();
+        let Some(key) = self.availability.due(AvailabilityKey::current(), now) else {
             return;
         };
-        if !force && self.availability_signature == Some(signature) {
+        let owned: Vec<_> = self
+            .availability_uids
+            .iter()
+            .copied()
+            .filter(|uid| uid.get_item_id().is_some())
+            .collect();
+        // Commit only a stable scan. The menu edge remains pending on failure.
+        if AvailabilityKey::current() != Some(key) {
+            self.availability.key = None;
             return;
         }
-        self.availability_signature = Some(signature);
-
+        if !self.availability.commit(key, now, owned) {
+            return;
+        }
         let mut config = self.base_config.clone();
-        filter_config_by_availability(&mut config);
+        filter_config_by_availability_with(&mut config, |uid| self.availability.owned.binary_search(&uid).is_ok());
         log::warn!("keybinds: available filter bindings={}", config.combos.len());
         self.config = config;
         self.refresh_combo_masks();
@@ -211,6 +215,7 @@ impl Mod {
     /// Cancel the synthetic W when gameplay processing is paused (menu/overlay)
     /// so a held key cannot leak into the next gameplay frame.
     pub fn cancel_pretend_w(&mut self) {
+        self.step_input = StepInput::default();
         self.release_pretend_w();
     }
 
@@ -286,7 +291,6 @@ impl Mod {
                 Ok(config) => {
                     self.base_config = config;
                     self.availability_uids = collect_availability_uids(&self.base_config);
-                    self.availability_signature = None;
                     self.refresh_available_bindings(true);
                     log::warn!("keybinds: runtime config reloaded");
                 }
@@ -299,6 +303,7 @@ impl Mod {
         let has_bindings = !self.config.combos.is_empty();
 
         self.emblem.tick();
+        paper_guard::tick_refunds();
         self.flow.tick();
         deathblow_paper::tick();
 
@@ -411,7 +416,7 @@ impl Mod {
         if let Some(key) = matched_key {
             match self.config.resolve(key) {
                 Some(Release::Art(uid)) => completed_art = Some((uid, ArtCombo::from_packed(key))),
-                Some(Release::Sidestep(_)) if !crate::inventory::sidesteps_available() => {}
+                Some(step @ Release::Sidestep(_)) if !crate::inventory::sidestep_available(step.uid()) => {}
                 Some(Release::Sidestep(side)) => {
                     sidestep = Some((side, ArtCombo::from_packed(key)));
                     self.combat_art.clear_fire();
@@ -745,6 +750,35 @@ impl Mod {
             self.realign_cooldown -= 1;
         }
         let sprinting = self.action_frame.held(ArtToken::Sprint);
+        // The shared sprint key stays down across the step transition. Keep
+        // aim through startup, then yield to sustained sprint.
+        let stepping = self.step_input.press(sprinting, dodging);
+        let busy = blocking || attacking || using_tool || jumping
+            || sidestep.is_some() || combo_owns_sprint
+            || crouch_held || self.action_frame.held(ArtToken::Grapple)
+            || self.action_frame.held(ArtToken::Interact);
+        let keys = [w_down, d_down, s_down, a_down];
+        let keyboard = self.step_input.keyboard(keys);
+        let (x, y) = if stick_active { stick.unwrap_or_default() } else { keyboard };
+        let direction = (w_down != s_down) || (a_down != d_down) || stick_active
+            || (stepping && (x != 0. || y != 0.));
+        self.step_input.advance(self.realign.moving && direction && !busy, stepping);
+        if self.realign.moving && direction {
+            let active = crate::features::facing_probe::movement::input(
+                movement_wanted(self.realign, direction, busy || (sprinting && self.step_input.aim_ticks == 0)),
+                self.action_frame.held_mask(),
+                stepping,
+            );
+            if !active {
+                self.step_input.advance(false, false);
+            } else if self.step_input.hint_ticks > 0 {
+                let hint = ground_step_hint(input_handler.action, x, y);
+                input_handler.action |= hint;
+                if stepping {
+                    log::info!("GROUND_STEP direction=({x:.2},{y:.2}) hint={hint:#x}");
+                }
+            }
+        }
         let wanted = realign_wanted(
             self.realign,
             moving,
@@ -805,6 +839,15 @@ fn collect_availability_uids(config: &Config) -> Vec<UID> {
         .filter(|release| !matches!(release, Release::Sidestep(_)))
         .map(Release::uid)
         .collect();
+    for release in config.combos.values() {
+        if let Release::Art(mut uid) = release {
+            while let Some(base) = art_fallback(uid) {
+                uids.push(base);
+                uid = base;
+            }
+        }
+    }
+    uids.extend(config.tool_multi_lock_secs.keys().copied());
     uids.extend(config.tool_on_t);
     uids.extend(config.tool_on_q);
     uids.sort_unstable();
@@ -812,37 +855,49 @@ fn collect_availability_uids(config: &Config) -> Vec<UID> {
     uids
 }
 
-fn availability_signature(uids: &[UID]) -> Option<u64> {
-    if !inventory_ready() {
-        return None;
-    }
-
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &uid in uids {
-        hash ^= uid as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        hash ^= u64::from(is_uid_available(uid));
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Some(hash)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AvailabilityKey {
+    owner: game::PlayerKey,
+    base: usize,
+    menu: u64,
 }
 
-fn inventory_ready() -> bool {
-    unsafe {
-        let game_data = game::game_data();
-        if game_data.is_null() {
-            return false;
-        }
-        let player = (*game_data).player_data;
-        if player.is_null() {
-            return false;
-        }
-        !(*player).inventory_data.is_null()
+impl AvailabilityKey {
+    fn current() -> Option<Self> {
+        Some(Self {
+            owner: game::PlayerKey::current()?,
+            base: game::inventory_base()?,
+            menu: menu_probe::menu_close_generation(),
+        })
     }
 }
 
-fn is_uid_available(uid: UID) -> bool {
-    uid.get_item_id().is_some()
+#[derive(Default)]
+struct Availability {
+    key: Option<AvailabilityKey>,
+    recheck: Option<Instant>,
+    owned: Vec<UID>,
+}
+
+impl Availability {
+    fn due(&mut self, current: Option<AvailabilityKey>, now: Instant) -> Option<AvailabilityKey> {
+        if current.is_none() {
+            self.key = None;
+        }
+        current.filter(|key| self.key != Some(*key) || self.recheck.is_some_and(|time| now >= time))
+    }
+
+    fn commit(&mut self, key: AvailabilityKey, now: Instant, owned: Vec<UID>) -> bool {
+        let changed = self
+            .key
+            .is_none_or(|old| old.owner != key.owner || old.base != key.base)
+            || self.owned != owned;
+        // An allocated bag can briefly be empty. Verify once after the load or menu edge.
+        self.recheck = (self.key != Some(key)).then(|| now + Duration::from_secs(1));
+        self.key = Some(key);
+        self.owned = owned;
+        changed
+    }
 }
 
 fn resolve_available_art_with<F>(uid: UID, available: &mut F) -> Option<UID>
@@ -885,13 +940,10 @@ where
     config.tool_multi_lock_secs.retain(|uid, _| available(*uid));
 }
 
-fn filter_config_by_availability(config: &mut Config) {
-    filter_config_by_availability_with(config, is_uid_available);
-}
-
 /// Which situations realign the facing to the camera's forward direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RealignCfg {
+    pub moving: bool,
     /// Blocking / deflecting.
     pub guard: bool,
     /// Sprint key held without a direction.
@@ -908,6 +960,7 @@ impl Default for RealignCfg {
     fn default() -> Self {
         Self {
             guard: true,
+            moving: false,
             sprint: true,
             idle: false,
             action: false,
@@ -916,7 +969,7 @@ impl Default for RealignCfg {
     }
 }
 
-fn realign_cfg_from_text(text: &str) -> RealignCfg {
+pub(crate) fn realign_cfg_from_text(text: &str) -> RealignCfg {
     let mut cfg = RealignCfg::default();
     for line in text.lines() {
         let Some((key, value)) = split_cfg_key_value(line) else {
@@ -927,6 +980,7 @@ fn realign_cfg_from_text(text: &str) -> RealignCfg {
             "防御回正" | "防御朝向回正" | "deflect realign" | "deflect realign enabled" | "pre-turn w" => {
                 cfg.guard = enabled;
             }
+            "移动回正" => cfg.moving = enabled,
             "冲刺回正" | "sprint realign" | "sprint realign enabled" => cfg.sprint = enabled,
             "站立回正" | "idle realign" | "standing realign" => cfg.idle = enabled,
             "攻击回正" | "action realign" | "attack realign" => cfg.action = enabled,
@@ -951,19 +1005,80 @@ fn parse_cfg_u16(raw: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
+#[derive(Default)]
+struct StepInput {
+    down: bool,
+    keys: [bool; 4],
+    newest: Option<usize>,
+    aim_ticks: u8,
+    hint_ticks: u8,
+}
+
+impl StepInput {
+    // A single tap may set both bits on different frames.
+    fn press(&mut self, sprint: bool, dodge: bool) -> bool {
+        let was_down = self.down;
+        self.down = sprint || dodge;
+        self.down && !was_down
+    }
+
+    fn advance(&mut self, allowed: bool, pressed: bool) {
+        (self.aim_ticks, self.hint_ticks) = if !allowed {
+            (0, 0)
+        } else if pressed {
+            // Keep virtual aim through startup. Only signal the selector for
+            // the initial input and two following input samples.
+            (12, 3)
+        } else {
+            (self.aim_ticks.saturating_sub(1), self.hint_ticks.saturating_sub(1))
+        };
+    }
+
+    // Only step selection needs rollover priority. Walking and combo inputs
+    // continue to use the original keyboard and analog values.
+    fn keyboard(&mut self, keys: [bool; 4]) -> (f32, f32) {
+        let mut fresh = (0..4).filter(|&i| keys[i] && !self.keys[i]);
+        if let Some(i) = fresh.next() {
+            self.newest = fresh.next().is_none().then_some(i);
+        } else {
+            self.newest = self.newest.filter(|&i| keys[i]);
+        }
+        self.keys = keys;
+        if let Some(i) = self.newest {
+            return [(0., 1.), (1., 0.), (0., -1.), (-1., 0.)][i];
+        }
+        let [w, d, s, a] = keys.map(i8::from);
+        ((d - a) as f32, (w - s) as f32)
+    }
+}
+
+// Channels 23/24 without 22 carry direction only. Never generate a dodge
+// request or combine with the Ashina trigger (22 + 23/24).
+fn ground_step_hint(action: u64, x: f32, y: f32) -> u64 {
+    const LEFT: u64 = 1 << 23;
+    const RIGHT: u64 = 1 << 24;
+    if action & ((1 << 22) | LEFT | RIGHT) != 0 || (x == 0. && y == 0.) {
+        return 0;
+    }
+    if y < 0. && -y >= x.abs() {
+        LEFT | RIGHT
+    } else if x.abs() >= y.abs() {
+        if x < 0. { LEFT } else { RIGHT }
+    } else {
+        0
+    }
+}
+
+fn movement_wanted(cfg: RealignCfg, direction: bool, busy: bool) -> bool {
+    cfg.moving && direction && !busy
+}
+
 /// Decide whether this tick should keep the facing on the camera.
 ///
 /// Priority: a direction input always wins; guarding is governed only by the
 /// guard switch and bypasses the post-movement cooldown; every other situation
 /// is blocked while the cooldown runs.
-fn realign_wanted(
-    cfg: RealignCfg,
-    moving: bool,
-    blocking: bool,
-    action: bool,
-    sprinting: bool,
-    cooldown: u16,
-) -> bool {
+fn realign_wanted(cfg: RealignCfg, moving: bool, blocking: bool, action: bool, sprinting: bool, cooldown: u16) -> bool {
     if moving {
         return false;
     }
@@ -1126,6 +1241,34 @@ mod availability_tests {
     }
 
     #[test]
+    fn unavailable_bag_retries_even_when_the_same_address_returns() {
+        let mut cache = Availability::default();
+        let now = Instant::now();
+        let key = AvailabilityKey {
+            owner: game::PlayerKey {
+                character: 1,
+                data: 2,
+                module: 3,
+            },
+            base: 4,
+            menu: 5,
+        };
+        assert!(cache.commit(key, now, vec![7100]));
+        assert_eq!(cache.due(None, now), None);
+        assert_eq!(cache.due(Some(key), now), Some(key));
+        assert!(cache.commit(key, now, vec![]));
+        assert_eq!(cache.due(Some(key), now), None);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(cache.due(Some(key), later), Some(key));
+        assert!(cache.commit(key, later, vec![5300]));
+        assert_eq!(cache.due(Some(key), later + Duration::from_secs(5)), None);
+        let menu = AvailabilityKey { menu: 6, ..key };
+        assert_eq!(cache.due(Some(menu), later), Some(menu));
+        assert_eq!(cache.due(None, later), None);
+        assert_eq!(cache.due(Some(menu), later), Some(menu));
+    }
+
+    #[test]
     fn availability_uid_cache_is_sorted_and_deduplicated() {
         let mut config = Config::default();
         config.bind(key(&[ArtToken::Block, ArtToken::Attack]), Release::Art(7100));
@@ -1139,7 +1282,7 @@ mod availability_tests {
         let uids = collect_availability_uids(&config);
         assert!(uids.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(uids.iter().filter(|&&uid| uid == 70500).count(), 1);
-        assert_eq!(uids, vec![7100, 70500, 78300]);
+        assert_eq!(uids, vec![ICHIMONJI, 7100, 70500, 78300]);
     }
 
     #[test]
@@ -1189,8 +1332,59 @@ mod availability_tests {
         assert_eq!(realign_cfg_from_text("回正冷却: 30").cooldown, 30);
         assert_eq!(realign_cfg_from_text("回正冷却：30帧").cooldown, 30);
         assert_eq!(realign_cfg_from_text("realign cooldown: 12").cooldown, 12);
-        assert_eq!(realign_cfg_from_text("realign cooldown: abc").cooldown, DEFAULT_REALIGN_COOLDOWN);
+        assert_eq!(
+            realign_cfg_from_text("realign cooldown: abc").cooldown,
+            DEFAULT_REALIGN_COOLDOWN
+        );
         assert_eq!(realign_cfg_from_text("回正冷却: 9999").cooldown, MAX_REALIGN_COOLDOWN);
+    }
+
+    #[test]
+    fn rapid_steps_follow_the_last_pressed_key() {
+        let mut step = StepInput::default();
+        assert_eq!(step.keyboard([false,false,false,true]), (-1.,0.));
+        assert_eq!(step.keyboard([false,true,false,true]), (1.,0.));
+        assert_eq!(step.keyboard([false,true,false,true]), (1.,0.));
+        assert_eq!(step.keyboard([false,true,true,false]), (0.,-1.));
+        assert_eq!(step.keyboard([true,false,true,false]), (0.,1.));
+        assert_eq!(step.keyboard([false,false,false,false]), (0.,0.));
+    }
+
+    #[test]
+    fn step_press_and_hint_do_not_repeat_on_sprint_hold() {
+        let mut step = StepInput::default();
+        assert!(step.press(true, false));
+        step.advance(true, true);
+        assert!(!step.press(true, true));
+        for _ in 0..3 {
+            assert!(!step.press(true, false));
+            step.advance(true, false);
+        }
+        assert_eq!((step.aim_ticks, step.hint_ticks), (9, 0));
+        assert!(!step.press(false, false));
+        assert!(step.press(false, true));
+        step.advance(true, true);
+        assert_eq!((step.aim_ticks, step.hint_ticks), (12, 3));
+        step.advance(false, false);
+        assert_eq!((step.aim_ticks, step.hint_ticks), (0, 0));
+    }
+
+    #[test]
+    fn ground_steps_keep_native_dodge_and_never_request_ashina() {
+        for (x, y, expected) in [(-1.,0.,1), (1.,0.,2), (0.,-1.,3), (0.,1.,0), (0.,0.,0), (-0.8,0.2,1)] {
+            assert_eq!(ground_step_hint(SPRINT, x, y), expected << 23);
+            assert_eq!(ground_step_hint(1 << 22, x, y), 0);
+        }
+    }
+
+    #[test]
+    fn movement_is_opt_in_and_yields_to_actions() {
+        assert!(!movement_wanted(realign_cfg_from_text(include_str!("../res/battle_instinct_zh.cfg")), true, false));
+        let cfg = realign_cfg_from_text("移动回正：开");
+        assert!(movement_wanted(cfg, true, false));
+        assert!(!movement_wanted(cfg, false, false));
+        assert!(!movement_wanted(cfg, true, true));
+        assert!(!movement_wanted(realign_cfg_from_text("移动回正: 关"), true, false));
     }
 
     #[test]
@@ -1211,10 +1405,7 @@ mod availability_tests {
         assert!(realign_wanted(all, false, false, false, false, 0));
         // Guard bypasses the cooldown, but only when the guard switch is on.
         assert!(realign_wanted(all, false, true, false, false, 60));
-        let no_guard = RealignCfg {
-            guard: false,
-            ..all
-        };
+        let no_guard = RealignCfg { guard: false, ..all };
         assert!(!realign_wanted(no_guard, false, true, false, false, 60));
         assert!(!realign_wanted(no_guard, false, true, false, false, 0));
         // The other switches still gate their own situations after the cooldown.

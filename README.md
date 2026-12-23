@@ -123,6 +123,12 @@
 
 - **[dec32](https://github.com/dec32)**：[Battle Instinct](https://github.com/dec32/sekiro-battle-instinct) 原作者——本 MOD 基于其代码与架构
 - **[Katalash](https://github.com/katalash)**：[ModEngine](https://github.com/katalash/ModEngine) 原作者——发行包内附带其 DLL 与配置
+- **H4SAKI、zpdmiller** — [Ashina Esoteric Arts Extended](https://www.nexusmods.com/sekiro/mods/1562)
+
+  苇名流·左侧身的动画及相关判定来源于该模组，苇名流·右侧身基于原动作镜像制作。本项目将两招适配至独立搓招系统。
+
+  感谢原作者的创作与贡献，相关素材权利归原权利人所有。
+
 - [Tmsrise](https://github.com/tmsrise)：[Sekiro Weapon Wheel](https://www.nexusmods.com/sekiro/mods/1058)
 - [ReaperAnon](https://github.com/ReaperAnon)：[Sekiro Hotkey System](https://www.nexusmods.com/sekiro/mods/1648)
 - [Yuzheng Wu](https://github.com/Persona-woo)：原版输入手感测试与改进

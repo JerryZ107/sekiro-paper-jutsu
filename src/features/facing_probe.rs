@@ -23,6 +23,8 @@
 //! | `facing_anim.enable` | log the live animation id whenever it changes |
 //! | `facing_off.enable` | leave the facing completely alone (observe vanilla behaviour) |
 
+pub mod movement;
+
 use std::{
     ffi::c_void,
     mem,
@@ -237,6 +239,9 @@ fn write_facing(reason: &str) {
     }
 
     let camera_yaw = unsafe { read_f32(camera + game::CAMERA_YAW_OFFSET) };
+    if !camera_yaw.is_finite() {
+        return;
+    }
     let target = wrap_pi(camera_yaw + std::f32::consts::PI);
     let yaw_slot = physics as usize + game::PHYSICS_ROTATION_OFFSET + 4;
     let previous = unsafe { read_f32(yaw_slot) };

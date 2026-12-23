@@ -137,7 +137,7 @@ fn sidestep_uid(vk: u32) -> Option<u32> {
 
 /// Called from the game's WndProc. Returns true if the message was consumed.
 pub(crate) fn on_key(hwnd: HWND, vk: u32) -> bool {
-    let sidestep = sidestep_uid(vk).filter(|_| crate::inventory::sidesteps_available());
+    let sidestep = sidestep_uid(vk).filter(|uid| crate::inventory::sidestep_available(*uid));
     if overlay_open() {
         {
             let mut state = lock_state();
@@ -374,7 +374,7 @@ fn open_editor(cfg_path: &std::path::Path, sidestep: Option<u32>) -> Result<Opti
     }
     let uid = selection.uid;
     if matches!(uid, crate::config::ASHINA_SIDESTEP | crate::config::ASHINA_RIGHT_SIDESTEP)
-        && !crate::inventory::sidesteps_available()
+        && !crate::inventory::sidestep_available(uid)
     {
         return Ok(None);
     }

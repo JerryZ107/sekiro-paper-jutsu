@@ -20,7 +20,7 @@
 // for prosthetic tools. The tier table above is therefore applied to the normal
 // stock alone, so a short normal stock downgrades exactly as specified.
 //
-// Read a fresh inventory before planning, then scan again before spending.
+// Reserve before scaling damage. Refund the same player on a no-damage reaction.
 // A rebuilt bag may reuse its address with a different row layout.
 //
 //----------------------------------------------------------------------------
@@ -28,12 +28,13 @@
 use std::{
     ffi::c_void,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use crate::{game, inventory, memory};
+use std::time::{Duration, Instant};
 
 const PLAYER_CURRENT_HP_OFFSET: usize = 0x18;
 const PLAYER_MAX_HP_OFFSET: usize = 0x1c;
@@ -65,6 +66,7 @@ struct MitigationPlan {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PendingHit {
+    owner: game::PlayerKey,
     raw_damage: i32,
     reduced_damage: i32,
     cost: u16,
@@ -151,10 +153,16 @@ impl PaperGuard {
                     snapshot.base
                 );
                 for &(off, quantity) in &snapshot.normal_rows[..snapshot.normal_count as usize] {
-                    log::info!("PAPER_ROW normal off={off:#x} id={} qty={quantity}", inventory::NORMAL_EMBLEM_GOODS_ID);
+                    log::info!(
+                        "PAPER_ROW normal off={off:#x} id={} qty={quantity}",
+                        inventory::NORMAL_EMBLEM_GOODS_ID
+                    );
                 }
                 for &(off, quantity) in &snapshot.temp_rows[..snapshot.temp_count as usize] {
-                    log::info!("PAPER_ROW temp off={off:#x} id={} qty={quantity}", inventory::TEMP_EMBLEM_GOODS_ID);
+                    log::info!(
+                        "PAPER_ROW temp off={off:#x} id={} qty={quantity}",
+                        inventory::TEMP_EMBLEM_GOODS_ID
+                    );
                 }
             }
         }
@@ -179,8 +187,8 @@ pub fn debug_enabled() -> bool {
 }
 
 /// Called before the game's damage reaction function. Scales the HP-damage
-/// field in place and returns enough information to spend paper afterwards.
-pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<PendingHit> {
+/// field only after payment and keeps the receipt for a possible refund.
+pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32, owner: game::PlayerKey) -> Option<PendingHit> {
     let guard = INSTANCE.get()?;
     if !guard.enabled.load(Ordering::Acquire) {
         return None;
@@ -222,13 +230,7 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
         return None;
     }
 
-    let Some(player) = game::player_ins() else {
-        if guard.debug {
-            log::info!("PAPER_SKIP no player ins raw={raw_damage}");
-        }
-        return None;
-    };
-    let player_addr = player as u64;
+    let player_addr = owner.character as u64;
     let target_a = unsafe { read_u64(info, DAMAGE_INFO_TARGET_OFFSET_A) };
     let target_b = unsafe { read_u64(info, DAMAGE_INFO_TARGET_OFFSET_B) };
     if target_a != player_addr && target_b != player_addr {
@@ -246,6 +248,9 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
         }
         return None;
     };
+    if player_data as usize != owner.data {
+        return None;
+    }
     let max_hp = unsafe { memory::read_u32(player_data as *const u8, PLAYER_MAX_HP_OFFSET) } as i32;
     if max_hp <= 0 {
         if guard.debug {
@@ -277,9 +282,7 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
     let Some(stock) = guard.read_stock() else {
         // An unreadable or invalid bag is distinct from a valid empty one.
         if guard.debug {
-            log::info!(
-                "PAPER_SKIP_NOSTOCK tier={tier:?} raw={raw_damage} (inventory scan unavailable)"
-            );
+            log::info!("PAPER_SKIP_NOSTOCK tier={tier:?} raw={raw_damage} (inventory scan unavailable)");
         }
         return None;
     };
@@ -296,6 +299,12 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
     };
 
     let reduced_damage = reduce_damage(raw_damage, plan.percent);
+    if !inventory::reserve_emblems(owner, plan.cost) {
+        if guard.debug {
+            log::info!("PAPER_SKIP reservation failed cost={}", plan.cost);
+        }
+        return None;
+    }
     unsafe { memory::write_i32(info, DAMAGE_INFO_HP_DAMAGE_OFFSET, reduced_damage) };
 
     if guard.debug {
@@ -310,6 +319,7 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
     }
 
     Some(PendingHit {
+        owner,
         raw_damage,
         reduced_damage,
         cost: plan.cost,
@@ -323,8 +333,51 @@ pub fn prepare_damage(damage_info: *mut c_void, hp_before: i32) -> Option<Pendin
     })
 }
 
-/// Called after the game's damage reaction function. If HP was actually lost,
-/// spend the paper dolls that paid for this hit.
+struct Refund {
+    owner: game::PlayerKey,
+    cost: u16,
+    deadline: Instant,
+}
+
+static REFUNDS: Mutex<Vec<Refund>> = Mutex::new(Vec::new());
+
+impl Refund {
+    // Retry only failures known to precede a write. Full stock settles the refund.
+    fn needs_retry(
+        &self,
+        now: Instant,
+        current: Option<game::PlayerKey>,
+        pay: impl FnOnce(game::PlayerKey, u16) -> Result<inventory::Grant, inventory::GrantError>,
+    ) -> bool {
+        if current != Some(self.owner) || now >= self.deadline {
+            log::warn!(
+                "paper guard: refund cancelled on expiry or player change cost={}",
+                self.cost
+            );
+            return false;
+        }
+        match pay(self.owner, self.cost) {
+            Ok(_) => false,
+            Err(inventory::GrantError::Unverified) => {
+                log::warn!("paper guard: unverified refund, no retry");
+                false
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+pub fn tick_refunds() {
+    let mut refunds = REFUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    if refunds.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let current = game::PlayerKey::current();
+    refunds.retain(|refund| refund.needs_retry(now, current, inventory::refund_emblems));
+}
+
+/// Never refund a different player or restore HP into a stale module.
 pub fn finish_damage(pending: Option<PendingHit>, chr_data: *mut u8, hp_after: i32) {
     let Some(pending) = pending else {
         return;
@@ -333,11 +386,21 @@ pub fn finish_damage(pending: Option<PendingHit>, chr_data: *mut u8, hp_after: i
         return;
     };
 
-    let actual_drop = (pending.hp_before - hp_after).max(0);
+    if game::PlayerKey::current() != Some(pending.owner) || pending.owner.module != chr_data as usize {
+        log::warn!("paper guard: player changed during reaction, skipping settlement");
+        return;
+    }
+    let actual_drop = pending.hp_before.saturating_sub(hp_after).max(0);
     if actual_drop == 0 {
-        // The hit dealt no HP damage after the reaction (blocked, deflected or
-        // a zero-damage animation). Nothing was actually mitigated, so nothing
-        // is spent. Logged so "hit but no paper" can be told apart from a miss.
+        let now = Instant::now();
+        let refund = Refund {
+            owner: pending.owner,
+            cost: pending.cost,
+            deadline: now + Duration::from_millis(500),
+        };
+        if refund.needs_retry(now, Some(pending.owner), inventory::refund_emblems) {
+            REFUNDS.lock().unwrap_or_else(|e| e.into_inner()).push(refund);
+        }
         if guard.debug {
             log::info!(
                 "PAPER_NODROP tier={:?} raw={} reduced={} hp={} (no HP lost)",
@@ -377,7 +440,7 @@ pub fn finish_damage(pending: Option<PendingHit>, chr_data: *mut u8, hp_after: i
         }
     }
 
-    let spent = inventory::spend_emblems(pending.cost);
+    let spent = pending.cost;
     if guard.debug {
         let after = guard.read_stock().unwrap_or_default();
         log::info!(
@@ -399,13 +462,6 @@ pub fn finish_damage(pending: Option<PendingHit>, chr_data: *mut u8, hp_after: i
             after.temp,
             pending.normal_before,
             after.normal
-        );
-    }
-    if spent < pending.cost {
-        log::warn!(
-            "paper guard: wanted to spend {} paper dolls but only spent {}",
-            pending.cost,
-            spent
         );
     }
 }
@@ -471,6 +527,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refund_recovers_missing_row_without_double_credit_or_crossing_players() {
+        let now = Instant::now();
+        let owner = game::PlayerKey {
+            character: 1,
+            data: 2,
+            module: 3,
+        };
+        let refund = Refund {
+            owner,
+            cost: 2,
+            deadline: now + Duration::from_millis(500),
+        };
+        assert!(refund.needs_retry(now, Some(owner), |_, _| Err(inventory::GrantError::MissingRow)));
+        assert!(!refund.needs_retry(now, Some(owner), |key, cost| {
+            assert_eq!((key, cost), (owner, 2));
+            Ok(inventory::Grant {
+                before: 0,
+                after: 2,
+                cap: 30,
+            })
+        }));
+        assert!(!refund.needs_retry(now, Some(owner), |_, _| Err(inventory::GrantError::Unverified)));
+        assert!(!refund.needs_retry(refund.deadline, Some(owner), |_, _| panic!("expired")));
+        assert!(
+            !refund.needs_retry(now, Some(game::PlayerKey { data: 4, ..owner }), |_, _| panic!(
+                "different save"
+            ))
+        );
+    }
+
+    #[test]
     fn damage_tiers_use_raw_damage_over_max_hp() {
         assert_eq!(tier_for_damage(100, 1000), None);
         assert_eq!(tier_for_damage(101, 1000), Some(Tier::One));
@@ -534,8 +621,7 @@ mod tests {
         assert_eq!(EmblemStock { temp: 9, normal: 1 }.spendable(), 1);
         assert_eq!(EmblemStock { temp: 9, normal: 0 }.spendable(), 0);
         assert_eq!(
-            plan_for(Tier::Three, EmblemStock { temp: 9, normal: 1 }.spendable())
-                .map(|plan| (plan.cost, plan.percent)),
+            plan_for(Tier::Three, EmblemStock { temp: 9, normal: 1 }.spendable()).map(|plan| (plan.cost, plan.percent)),
             Some((1, 20))
         );
     }

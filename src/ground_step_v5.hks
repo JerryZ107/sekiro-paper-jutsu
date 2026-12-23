@@ -1,0 +1,10 @@
+        -- BI camera-relative ground step
+        stickAngle = 0
+        stickLevel = hkbGetVariable("MoveSpeedLevel")
+        if stickLevel > 0 then
+            if current_hkb_state ~= HKB_STATE_SPRINT_JUMP_START and hkbGetVariable("KickStickLevel") > 0 then
+                stickAngle = hkbGetVariable("KickAngle")
+            else
+                stickAngle = hkbGetVariable("MoveAngle")
+            end
+        end

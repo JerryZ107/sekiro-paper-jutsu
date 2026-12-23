@@ -460,7 +460,7 @@ pub fn active_bind_file_name(cfg_path: &Path) -> String {
 
 fn set_active_bind_file(cfg_path: &Path, file: &str) -> Result<()> {
     if profile_suffix(file).is_none() {
-        return Err(anyhow!("无效的存档文件名：{file}"));
+        return Err(anyhow!("无效的方案文件名：{file}"));
     }
     let dir = bind_dir(cfg_path);
     if file == KEYBIND_FILE {
@@ -471,7 +471,7 @@ fn set_active_bind_file(cfg_path: &Path, file: &str) -> Result<()> {
         return Ok(());
     }
     if !dir.join(file).is_file() {
-        return Err(anyhow!("存档文件不存在：{file}"));
+        return Err(anyhow!("方案文件不存在：{file}"));
     }
     fs::write(dir.join(KEYBIND_POINTER_FILE), file.as_bytes()).with_context(|| format!("write {KEYBIND_POINTER_FILE}"))
 }
@@ -518,39 +518,38 @@ pub fn sanitize_profile_name(raw: &str) -> Result<String> {
             .chars()
             .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'));
     if invalid {
-        return Err(anyhow!("存档名称需为 1–20 个字符，且不能包含 \\ / : * ? \" < > |"));
+        return Err(anyhow!("方案名称需为 1–20 个字符，且不能包含 \\ / : * ? \" < > |"));
     }
     Ok(name.to_string())
 }
 
-/// Copy the current keybinds into a new profile file; returns its file name.
+/// Create a blank profile without changing the active file; returns its file name.
 pub fn create_profile(cfg_path: &Path, suffix: &str) -> Result<String> {
     let file = profile_file_name(suffix);
     let path = bind_dir(cfg_path).join(&file);
     if path.exists() {
-        return Err(anyhow!("存档「{file}」已存在"));
+        return Err(anyhow!("方案「{file}」已存在"));
     }
-    let ui = UiBindings::load(cfg_path)?;
-    ui.write_to(&path)?;
+    UiBindings::default().write_to(&path)?;
     Ok(file)
 }
 
 /// Rename a profile file; the pointer follows the rename when it was active.
 pub fn rename_profile(cfg_path: &Path, file: &str, suffix: &str) -> Result<String> {
     if file == KEYBIND_FILE {
-        return Err(anyhow!("默认存档不能重命名"));
+        return Err(anyhow!("默认方案不能重命名"));
     }
     let dir = bind_dir(cfg_path);
     let source = dir.join(file);
     if !source.is_file() {
-        return Err(anyhow!("存档不存在：{file}"));
+        return Err(anyhow!("方案不存在：{file}"));
     }
     let target_file = profile_file_name(suffix);
     if target_file == file {
         return Ok(file.to_string());
     }
     if dir.join(&target_file).exists() {
-        return Err(anyhow!("存档「{target_file}」已存在"));
+        return Err(anyhow!("方案「{target_file}」已存在"));
     }
     // Resolve the active file before the rename: afterwards the pointer would
     // fall back to the default because the old name no longer exists.
@@ -570,7 +569,7 @@ pub fn apply_profile(cfg_path: &Path, file: &str) -> Result<()> {
 /// Delete a profile file; deleting the active one falls back to the default.
 pub fn delete_profile(cfg_path: &Path, file: &str) -> Result<()> {
     if file == KEYBIND_FILE {
-        return Err(anyhow!("默认存档不能删除"));
+        return Err(anyhow!("默认方案不能删除"));
     }
     let was_active = active_bind_file_name(cfg_path) == file;
     let path = bind_dir(cfg_path).join(file);
@@ -898,7 +897,7 @@ pub fn apply_to_config(config: &mut Config, ui: &UiBindings) -> Result<()> {
             if let Some(previous) = config.combos.insert(packed, release) {
                 if previous.uid() != *uid {
                     return Err(anyhow!(
-                        "键位方案冲突：UID {} 和 UID {uid} 都使用了 {keys:?}",
+                        "键位冲突：UID {} 和 UID {uid} 都使用了 {keys:?}",
                         previous.uid()
                     ));
                 }
@@ -1169,7 +1168,7 @@ mod tests {
             .insert(7100, vec![vec![KeyToken::Interact, KeyToken::Interact]]);
         ui.save(&cfg).unwrap();
 
-        // New save = numbered copy; it does not switch the active file.
+        // New save = blank profile; it does not switch the active file.
         let first = create_profile(&cfg, "1").unwrap();
         assert_eq!(first, "battle_instinct_keybinds1.json");
         assert!(dir.join(&first).is_file());
@@ -1185,7 +1184,7 @@ mod tests {
 
         // Edits after the switch land in the active profile file only.
         let mut active = UiBindings::load(&cfg).unwrap();
-        assert_eq!(active.entries[&7100], vec![vec![KeyToken::Up, KeyToken::Attack]]);
+        assert!(active.entries.is_empty());
         active
             .entries
             .insert(7100, vec![vec![KeyToken::Jump, KeyToken::Crouch]]);
@@ -1198,10 +1197,10 @@ mod tests {
         );
         let first_text = std::fs::read_to_string(dir.join(&first)).unwrap();
         let first_saved = UiBindings::parse(&first_text).unwrap();
-        assert_eq!(
-            first_saved.entries[&7100],
-            vec![vec![KeyToken::Interact, KeyToken::Interact]]
-        );
+        assert!(first_saved.entries.is_empty());
+        assert!(first_saved.combo_windows.is_none());
+        assert!(first_saved.tool_lock_ms.is_empty());
+        assert!(first_saved.disabled.is_empty());
 
         // Backups and other JSONs never show up as profiles.
         std::fs::write(dir.join("battle_instinct_keybinds1.json.bak"), "{}").unwrap();

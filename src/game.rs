@@ -342,3 +342,22 @@ pub fn inventory_data() -> Option<*const InventoryData> {
 pub fn inventory_base() -> Option<usize> {
     inventory_data().map(|inventory| unsafe { (inventory as *const u8).add(0x10) as usize })
 }
+
+/// Identity only. Re-resolve before using player memory after a callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlayerKey {
+    pub character: usize,
+    pub data: usize,
+    pub module: usize,
+}
+
+impl PlayerKey {
+    pub fn current() -> Option<Self> {
+        let character = player_ins()?;
+        Some(Self {
+            character: character as usize,
+            data: player_data()? as usize,
+            module: chr_data_module(character)? as usize,
+        })
+    }
+}

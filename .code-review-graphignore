@@ -1,0 +1,3 @@
+# 本地第三方工具链（DS ANIM STUDIO / DarkScript / Yabber / 参数编辑器等），
+# 不属于本仓库源码，不进入代码图谱与 wiki。
+/tools.must-gitignore/**

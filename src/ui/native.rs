@@ -273,7 +273,20 @@ fn refresh(this: usize, picker: bool) {
     } else {
         game_menu::native_detail()
     };
-    let Some(d) = detail.filter(|d| d.dialog == this) else {
+    let detail = detail.filter(|d| d.dialog == this);
+    // Only observe values already collected by the dialog update. The menu
+    // poller must not follow pointers into a changing skill list.
+    thread_local! {
+        static LAST_SKILL: std::cell::Cell<Option<(u64, u32, u32, u32, u32)>> = const { std::cell::Cell::new(None) };
+    }
+    let skill = detail.as_ref().and_then(|d| {
+        let pages = d.skill_pages?;
+        Some((menu_probe::menu_close_generation(), d.indices.0, d.indices.1, pages, d.index))
+    });
+    if LAST_SKILL.replace(skill) != skill {
+        log::info!("skill-page: (generation, category, row, effective, index) = {skill:?}");
+    }
+    let Some(d) = detail else {
         *slot = None;
         return;
     };

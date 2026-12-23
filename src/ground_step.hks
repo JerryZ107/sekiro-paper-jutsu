@@ -1,0 +1,16 @@
+        -- BI camera-relative ground step
+        stickAngle = 0
+        stickLevel = hkbGetVariable("MoveSpeedLevel")
+        -- Without the Ashina token, the two reserve channels encode the
+        -- original GroundStep selector direction, independent of KickAngle.
+        if env(1108, 22) <= 0 then
+            if env(1108, 23) > 0 then
+                if env(1108, 24) > 0 then
+                    stickAngle = 180
+                else
+                    stickAngle = -90
+                end
+            elseif env(1108, 24) > 0 then
+                stickAngle = 90
+            end
+        end

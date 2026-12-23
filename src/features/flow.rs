@@ -5,6 +5,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::anyhow;
@@ -98,6 +99,8 @@ impl FlowConfig {
 
 #[derive(Clone, Copy, Debug)]
 struct DamageEvent {
+    captured: Instant,
+    owner: game::PlayerKey,
     hp_drop: i32,
     posture_drop: i32,
     guard_reaction: bool,
@@ -156,7 +159,7 @@ pub fn install_damage_hook() -> anyhow::Result<()> {
 }
 
 unsafe extern "system" fn damage_reaction_detour(
-    owner: *mut c_void,
+    reaction_owner: *mut c_void,
     arg1: *mut c_void,
     damage_info: *mut c_void,
     arg3: u8,
@@ -166,8 +169,9 @@ unsafe extern "system" fn damage_reaction_detour(
         return 0;
     };
 
+    let owner = game::PlayerKey::current();
     let (module, hp_before, posture_before) = unsafe {
-        let module = game::player_chr_data_module();
+        let module = owner.map(|key| key.module as *mut u8);
         let hp_before = module.map(|data| read_i32(data, CURRENT_HP_OFFSET)).unwrap_or(0);
         let posture_before = module.map(|data| read_i32(data, CURRENT_STAMINA_OFFSET)).unwrap_or(0);
         (module, hp_before, posture_before)
@@ -175,10 +179,16 @@ unsafe extern "system" fn damage_reaction_detour(
 
     // Read the raw (pre-mitigation) damage info for deathblow-paper detection.
     crate::features::deathblow_paper::observe_damage(damage_info);
-    let paper_pending = crate::features::paper_guard::prepare_damage(damage_info, hp_before);
+    let paper_pending = owner.and_then(|key| crate::features::paper_guard::prepare_damage(damage_info, hp_before, key));
 
-    let result = unsafe { original(owner, arg1, damage_info, arg3, arg4) };
+    let result = unsafe { original(reaction_owner, arg1, damage_info, arg3, arg4) };
 
+    let Some(owner) = owner.filter(|key| Some(*key) == game::PlayerKey::current()) else {
+        if paper_pending.is_some() {
+            log::warn!("paper guard: player changed during damage callback, skipping stale writes");
+        }
+        return result;
+    };
     let (hp_after, posture_after, guard_reaction, perfect_deflect) = unsafe {
         let hp_after = module
             .map(|data| read_i32(data, CURRENT_HP_OFFSET))
@@ -200,21 +210,21 @@ unsafe extern "system" fn damage_reaction_detour(
 
     crate::features::paper_guard::finish_damage(paper_pending, module.unwrap_or(std::ptr::null_mut()), hp_after);
 
-    let hp_drop = (hp_before - hp_after).max(0);
-    let posture_drop = (posture_before - posture_after).max(0);
+    let hp_drop = hp_before.saturating_sub(hp_after).max(0);
+    let posture_drop = posture_before.saturating_sub(posture_after).max(0);
 
     // Diagnostic: the hit went through the damage reaction and HP was lost, but
     // the paper guard did not take it (raw damage was 0, the target check
     // failed, the stock was unknown, ...). Without this line those hits look
     // exactly like "the hook never ran", which is a different problem.
     if hp_drop > 0 && paper_pending.is_none() && crate::features::paper_guard::debug_enabled() {
-        log::info!(
-            "PAPER_MISS_UNHANDLED hp={hp_before}->{hp_after} drop={hp_drop} info={damage_info:p}"
-        );
+        log::info!("PAPER_MISS_UNHANDLED hp={hp_before}->{hp_after} drop={hp_drop} info={damage_info:p}");
     }
 
     if hp_drop > 0 || posture_drop > 0 || guard_reaction {
         push_damage_event(DamageEvent {
+            captured: Instant::now(),
+            owner,
             hp_drop,
             posture_drop,
             guard_reaction,
@@ -291,6 +301,8 @@ impl FlowState {
 }
 
 pub struct Flow {
+    deferred: Vec<DamageEvent>,
+    owner: Option<game::PlayerKey>,
     config: FlowConfig,
     state: FlowState,
     warned_hook_unavailable: bool,
@@ -311,6 +323,8 @@ impl Flow {
             config.debug
         );
         Flow {
+            deferred: Vec::new(),
+            owner: None,
             config,
             state: FlowState::default(),
             warned_hook_unavailable: false,
@@ -318,8 +332,58 @@ impl Flow {
         }
     }
 
+    fn sync_owner(&mut self, owner: Option<game::PlayerKey>, events: &mut Vec<DamageEvent>) {
+        if owner.is_none() || self.owner != owner {
+            self.state.reset();
+            self.dbg_last_hp = None;
+            self.owner = owner;
+        }
+        events.retain(|event| Some(event.owner) == owner);
+    }
+
+    // A module can briefly disappear while the character is still present.
+    // Preserve event order, but never carry a refund across a load or death.
+    fn recover_events(
+        &mut self,
+        identity: Option<(usize, usize)>,
+        waiting: bool,
+        events: &mut Vec<DamageEvent>,
+        now: Instant,
+    ) {
+        if !self.deferred.is_empty() {
+            self.deferred.append(events);
+            *events = mem::take(&mut self.deferred);
+        }
+        events.retain(|event| {
+            identity == Some((event.owner.character, event.owner.data))
+                && now.saturating_duration_since(event.captured) < Duration::from_millis(100)
+        });
+        if waiting {
+            self.deferred = mem::take(events);
+        }
+    }
+
     pub fn tick(&mut self) {
-        let events = take_damage_events();
+        let mut events = take_damage_events();
+        if events.is_empty()
+            && self.deferred.is_empty()
+            && self.state.timeout_left == 0
+            && self.dbg_last_hp.is_none()
+            && !self.config.debug
+            && !crate::features::paper_guard::debug_enabled()
+        {
+            return;
+        }
+        let current = game::PlayerKey::current();
+        if current.is_none() || !self.deferred.is_empty() {
+            let identity = game::player_ins()
+                .zip(game::player_data())
+                .map(|(c, d)| (c as usize, d as usize));
+            self.recover_events(identity, current.is_none(), &mut events, Instant::now());
+        }
+        let owner = current.filter(|key| unsafe { read_i32(key.module as *const u8, CURRENT_HP_OFFSET) > 0 });
+        self.sync_owner(owner, &mut events);
+        let Some(owner) = owner else { return };
 
         // Watchdog: damage that never reaches the damage-reaction hook (poison,
         // burn, falling, scripted damage, or a hook the game bypassed) is
@@ -334,6 +398,13 @@ impl Flow {
             return;
         }
 
+        // Check learned status only for incoming hits. The same hook also
+        // handles the starting passives, which must work before Bloodsmoke.
+        if !events.is_empty() && !crate::inventory::flow_available() {
+            self.state.reset();
+            return;
+        }
+
         if !DAMAGE_HOOK_ACTIVE.load(Ordering::Acquire) {
             if !self.warned_hook_unavailable {
                 self.warned_hook_unavailable = true;
@@ -342,16 +413,7 @@ impl Flow {
             return;
         }
 
-        // Common case: no hit, no active timeout, and no per-frame debug trace.
-        // Avoid resolving the player/module pointer chain and reading stamina.
-        if events.is_empty() && !self.config.debug && self.state.timeout_left == 0 {
-            return;
-        }
-
-        let Some(chr_data) = game::player_chr_data_module() else {
-            return;
-        };
-
+        let chr_data = owner.module as *mut u8;
         let max_stamina = unsafe { read_i32(chr_data, MAX_STAMINA_OFFSET) };
 
         if let Some(old) = self.state.tick_timeout() {
@@ -448,9 +510,7 @@ impl Flow {
         };
         let saw_hit = events.iter().any(|event| event.hp_drop > 0);
         if hp < prev && prev > 0 && !saw_hit {
-            log::info!(
-                "PAPER_MISS_NO_HOOK hp={prev}->{hp} (HP dropped with no damage-reaction event)"
-            );
+            log::info!("PAPER_MISS_NO_HOOK hp={prev}->{hp} (HP dropped with no damage-reaction event)");
         }
         self.dbg_last_hp = Some(hp);
     }
@@ -613,9 +673,55 @@ mod tests {
     }
 
     #[test]
+    fn changed_module_and_death_drop_old_stacks_and_events() {
+        let mut flow = Flow::from_text("");
+        let a = game::PlayerKey {
+            character: 1,
+            data: 2,
+            module: 3,
+        };
+        let b = game::PlayerKey { module: 4, ..a };
+        let hit = DamageEvent {
+            captured: Instant::now(),
+            owner: a,
+            hp_drop: 0,
+            posture_drop: 30,
+            guard_reaction: true,
+            perfect_deflect: true,
+        };
+        let mut events = vec![hit];
+        let identity = Some((a.character, a.data));
+        flow.recover_events(identity, true, &mut events, hit.captured);
+        assert!(events.is_empty());
+        flow.recover_events(identity, false, &mut events, hit.captured + Duration::from_millis(16));
+        assert_eq!(events.len(), 1);
+        flow.recover_events(identity, true, &mut events, hit.captured);
+        flow.recover_events(identity, false, &mut events, hit.captured + Duration::from_millis(150));
+        assert!(events.is_empty());
+        let mut events = vec![hit, DamageEvent { owner: b, ..hit }];
+        flow.owner = Some(a);
+        flow.state.stacks = 7;
+        flow.state.timeout_left = 90;
+        flow.sync_owner(Some(b), &mut events);
+        assert_eq!((flow.state.stacks, flow.state.timeout_left), (0, 0));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].owner, b);
+        flow.state.stacks = 2;
+        flow.sync_owner(None, &mut events);
+        assert_eq!(flow.state.stacks, 0);
+        assert!(events.is_empty());
+    }
+
+    #[test]
     fn damage_event_queue_uses_pending_fast_path() {
         assert!(take_damage_events().is_empty());
         push_damage_event(DamageEvent {
+            captured: Instant::now(),
+            owner: game::PlayerKey {
+                character: 1,
+                data: 2,
+                module: 3,
+            },
             hp_drop: 1,
             posture_drop: 0,
             guard_reaction: false,

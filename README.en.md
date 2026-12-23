@@ -119,6 +119,12 @@ See [GitHub Releases](https://github.com/JerryZ107/sekiro-paper-jutsu/releases) 
 
 - **[dec32](https://github.com/dec32)**: [Battle Instinct](https://github.com/dec32/sekiro-battle-instinct) original author — this MOD is based on their code and architecture
 - **[Katalash](https://github.com/katalash)**: [ModEngine](https://github.com/katalash/ModEngine) original author — DLL and config are bundled in the release
+- **H4SAKI and zpdmiller** — [Ashina Esoteric Arts Extended](https://www.nexusmods.com/sekiro/mods/1562)
+
+  The Ashina Left Sidestep animation and its timing events come from this mod. We mirrored the original animation to create Ashina Right Sidestep and integrated both moves into our standalone combo system.
+
+  Special thanks to the original creators for their work. All rights to these assets remain with their respective owners.
+
 - [Tmsrise](https://github.com/tmsrise): [Sekiro Weapon Wheel](https://www.nexusmods.com/sekiro/mods/1058)
 - [ReaperAnon](https://github.com/ReaperAnon): [Sekiro Hotkey System](https://www.nexusmods.com/sekiro/mods/1648)
 - [Yuzheng Wu](https://github.com/Persona-woo): input-feel testing and improvements on the original

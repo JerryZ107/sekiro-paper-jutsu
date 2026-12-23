@@ -32,6 +32,62 @@ const NATIVE_FILES: [&str; 7] = [
 pub(crate) const NATIVE_CONFIG: &str = "BI-native/pwsh.txt";
 const MERGER: &str = include_str!("../tools/ashina_step/build_native_skills.ps1");
 const STAMP: &str = "battle_instinct_step.stamp";
+const GROUND_STEP: &str = include_str!("ground_step.hks");
+
+fn camera_steps(game: &Path) -> Result<bool> {
+    let cfg = game.join("battle_instinct.cfg");
+    Ok(cfg.try_exists()? && !game.join("facing_off.enable").try_exists()?
+        && crate::core::realign_cfg_from_text(&fs::read_to_string(cfg)?).moving)
+}
+
+// Only exchange the unlocked body. Keep custom events after the selectors,
+// true lock-on, no-direction steps and the independent Ashina branch intact.
+fn merge_ground_step(source: &str, enabled: bool) -> Result<Option<String>> {
+    const MARK: &str = "-- BI camera-relative ground step";
+    const HEADER: &str = "function _fireGroundStep(current_hkb_state)";
+    let marked = source.contains(MARK);
+    if !marked && !enabled {
+        return Ok(None);
+    }
+    ensure!(source.matches(HEADER).count() == 1 && source.matches(MARK).count() <= 1,
+        "垫步脚本入口缺失或重复，已停止合并");
+    let start = source.find(HEADER).unwrap();
+    let body = source[start..].split("\nend").next().unwrap();
+    let nl = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let original = format!("        stickAngle = 0{nl}        stickLevel = hkbGetVariable(\"MoveSpeedLevel\")");
+    let patched = GROUND_STEP.trim_end().replace("\r\n", "\n").replace('\n', nl);
+    // Migrate only the exact previous fragment, never another mod's variant.
+    let legacy = include_str!("ground_step_v5.hks").trim_end().replace("\r\n", "\n").replace('\n', nl);
+    let upgrade = marked && body.contains(&legacy);
+    let expected = if upgrade { &legacy } else if marked { &patched } else { &original };
+    let pattern = format!("{nl}    else{nl}{expected}{nl}    end{nl}    _set4DirStepDir(stickAngle, stickLevel){nl}    _set4DirStepTilt(stickAngle)");
+    ensure!((body.contains("if env(1118) == TRUE then") || body.contains("if env(IsLockedOn) == TRUE then"))
+        && body.matches(&pattern).count() == 1, "未锁定垫步分支与现有 Mod 冲突，已停止合并");
+    if enabled == marked && !upgrade {
+        return Ok(None);
+    }
+    let pos = start + body.find(&pattern).unwrap() + nl.len() * 2 + "    else".len();
+    let mut result = source.to_owned();
+    result.replace_range(pos..pos + expected.len(), if enabled { &patched } else { &original });
+    Ok(Some(result))
+}
+
+fn stage_ground_step(stage: &Path, mods: &Path, enabled: bool) -> Result<()> {
+    let name = FILES[3];
+    let pending = stage.join("pending").join(name);
+    let prepared = pending.try_exists()?;
+    let source = fs::read_to_string(if prepared { pending.clone() } else { mods.join(name) })?;
+    if let Some(merged) = merge_ground_step(&source, enabled)? {
+        if !prepared {
+            let backup = stage.join(name);
+            fs::create_dir_all(backup.parent().unwrap())?;
+            fs::write(backup, source)?;
+            fs::create_dir_all(pending.parent().unwrap())?;
+        }
+        fs::write(pending, merged)?;
+    }
+    Ok(())
+}
 
 fn target(game: &Path, s: &str) -> Result<PathBuf> {
     let path = PathBuf::from(s);
@@ -46,7 +102,8 @@ fn target(game: &Path, s: &str) -> Result<PathBuf> {
 // Content changes invalidate the cache even if an archive preserved its timestamps.
 fn fingerprint(game: &Path, mods: &Path) -> Result<String> {
     let mut h = DefaultHasher::new();
-    "step-v1".hash(&mut h);
+    GROUND_STEP.hash(&mut h);
+    camera_steps(game)?.hash(&mut h);
     let exe = fs::metadata(game.join("AshinaStep.exe"))?;
     (exe.len(), exe.modified()?).hash(&mut h);
     let ini = game.join("modengine.ini");
@@ -216,9 +273,12 @@ fn install(game: &Path) -> Result<usize> {
         return Err(e);
     }
     let mods = target(game, &fs::read_to_string(stage.join("target.txt"))?)?;
+    let enabled = camera_steps(game)?;
+    stage_ground_step(&stage, &mods, enabled)?;
     if game.join(NATIVE_CONFIG).try_exists()? {
         prepare_skills(game, &mods, &stage)?;
     }
+    ensure!(camera_steps(game)? == enabled, "移动回正设置在合并期间已改变");
     let count = publish(&stage, &mods)?;
     if count == 0 {
         for name in ["target.txt", "new-files.txt"] {
@@ -265,6 +325,26 @@ fn run(game: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_step_preserves_other_mods_and_round_trips() -> Result<()> {
+        let base = include_str!("../third_party/ashina_step/action/script/c0000_transition.hks");
+        for nl in ["\n", "\r\n"] {
+            let custom = base.replace("\r\n", "\n").replace('\n', nl)
+                .replace("FireEvent(\"W_GroundStep\")", "CustomStepEvent()");
+            let merged = merge_ground_step(&custom, true)?.unwrap();
+            assert!(merged.contains("CustomStepEvent()"));
+            assert!(merge_ground_step(&merged, true)?.is_none());
+            assert_eq!(merge_ground_step(&merged, false)?.unwrap(), custom);
+            assert!(merge_ground_step(&custom.replace("stickAngle = 0", "stickAngle = 40"), true).is_err());
+            assert!(merge_ground_step(&merged.replace("stickAngle = -90", "stickAngle = -60"), false).is_err());
+            let legacy = merged.replace(&GROUND_STEP.trim_end().replace("\r\n", "\n").replace('\n', nl),
+                &include_str!("ground_step_v5.hks").trim_end().replace("\r\n", "\n").replace('\n', nl));
+            assert_eq!(merge_ground_step(&legacy, true)?.unwrap(), merged);
+            assert_eq!(merge_ground_step(&legacy, false)?.unwrap(), custom);
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejects_paths_outside_mod_root() {

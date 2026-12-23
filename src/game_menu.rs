@@ -185,19 +185,6 @@ fn current_page_component() -> Option<usize> {
     read_usize(dialog + 0x1248 + raw_tab.checked_mul(mem::size_of::<usize>())?)
 }
 
-// Sekiro 1.06 skill page: the pause-menu next-page callback at RVA
-// 0xCEE133 follows dialog + 0x1258, then the detail object at +0x19D8.
-pub(crate) fn skill_detail() -> Option<(usize, u32, u32)> {
-    if active_tab()? != SKILL_PAGE_TYPE {
-        return None;
-    }
-    let dialog = MAIN_MENU_DIALOG_POINTER.load(Ordering::Acquire);
-    let page = read_usize(dialog.checked_add(MAIN_MENU_SKILL_PAGE_OFFSET)?)?;
-    let counts = page.checked_add(0x19d8 + 0x910)?;
-    counts.checked_add(16)?;
-    Some((read_usize(counts)?, read_u32(counts + 8)?, read_u32(counts + 12)?))
-}
-
 // Equipment grid IDs come from the menu's 12-entry slot directory.
 // Only the even tool slots and the combat-art slot have binding targets.
 fn equipped(index: u32, uid: u32) -> Option<MenuSelection> {
@@ -222,6 +209,7 @@ pub(crate) struct Detail {
     pub address: usize,
     pub indices: (u32, u32),
     pub available: bool,
+    pub skill_pages: Option<u32>,
     pub index: u32,
 }
 
@@ -262,6 +250,7 @@ pub(crate) fn picker_detail(dialog: usize) -> Option<Detail> {
         dialog,
         address,
         indices: (index, uid),
+        skill_pages: None,
         available,
         index: read_u32(address + 0x91c)?,
     })
@@ -306,7 +295,8 @@ pub(crate) fn native_detail() -> Option<Detail> {
         _ => return None,
     };
     let address = page.checked_add(offset)?;
-    if read_usize(address + 0x910)? != 3 || !matches!(read_u32(address + 0x918)?, 1..=3) {
+    let effective = read_u32(address + 0x918)?;
+    if read_usize(address + 0x910)? != 3 || !matches!(effective, 1..=3) {
         return None;
     }
     Some(Detail {
@@ -314,6 +304,7 @@ pub(crate) fn native_detail() -> Option<Detail> {
         address,
         indices,
         available,
+        skill_pages: (tab == SKILL_PAGE_TYPE).then_some(effective),
         index: read_u32(address + 0x91c)?,
     })
 }

@@ -97,6 +97,7 @@ impl CapChecks {
         // Never lower the cap using a truncated inventory or a missing paper
         // row. A genuine zero-skill save can still settle at 20 after load.
         if !complete {
+            self.after_load = Some(now + LOAD_RECHECK);
             self.lower = None;
             return false;
         }
@@ -173,6 +174,7 @@ impl Emblem {
         }
         let Some(snapshot) = inventory::scan(key.base).filter(|s| s.valid) else {
             self.checks.record_scan(key, now);
+            self.checks.after_load = Some(now + LOAD_RECHECK);
             self.checks.lower = None;
             return;
         };
@@ -353,6 +355,23 @@ mod tests {
         assert!(!checks.confirm(new, empty, false, start + CONFIRM_LOWER * 2));
         assert!(!checks.confirm(new, empty, true, start + CONFIRM_LOWER * 3));
         assert!(!checks.confirm(new, [true, false, false, false, false], true, start + CONFIRM_LOWER * 4));
+    }
+
+    #[test]
+    fn missing_paper_rechecks_until_two_complete_scans_confirm_decrease() {
+        let mut checks = CapChecks::default();
+        let start = Instant::now();
+        let old = key(30);
+        for i in 0..3 {
+            let now = start + LOAD_RECHECK * i;
+            assert!(checks.due(old, now));
+            assert!(!checks.confirm(old, [false; 5], false, now));
+            assert!(!checks.due(old, now + Duration::from_millis(100)));
+        }
+        let recovered = start + LOAD_RECHECK * 3;
+        assert!(checks.due(old, recovered));
+        assert!(!checks.confirm(old, [false; 5], true, recovered));
+        assert!(checks.confirm(old, [false; 5], true, recovered + CONFIRM_LOWER));
     }
 
     #[test]

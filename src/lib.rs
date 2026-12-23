@@ -6,6 +6,7 @@ mod cfg_meta;
 mod config;
 mod core;
 mod device;
+mod emblem_hud;
 mod features;
 mod frame;
 mod game;
@@ -376,6 +377,7 @@ fn modify(path: &Path) {
         menu_probe::start_menu_monitor();
         init_step(4, "reading config and creating Mod (this includes gamepad init)");
         let modification = Mod::new(&path)?;
+        let move_realign = modification.movement_realign_enabled();
         init_step(5, "Mod created");
         log::warn!(
             "perf: event-driven inventory refresh, WASD polling, physical W hook for pre-turn, dynamic mouse hook"
@@ -444,6 +446,15 @@ fn modify(path: &Path) {
                 load_console::print_line(&format!("  ✗ 朝向钩子安装失败，回正退回 3 帧 W: {error:#}"));
             }
         }
+        if move_realign && !marker("facing_off.enable") {
+            match features::facing_probe::movement::install() {
+                Ok(()) => load_console::print_line("  ✔ 移动回正已安装"),
+                Err(e) => {
+                    log::error!("movement realign disabled: {e:#}");
+                    load_console::print_line(&format!("  ✗ 移动回正未启用 {e:#}"));
+                }
+            }
+        }
         if facing_dump {
             features::facing_probe::request_dump();
         }
@@ -464,6 +475,10 @@ fn modify(path: &Path) {
             load_console::print_line(&format!("  ✗ 菜单选中项 Hook 安装失败（战斗功能继续）: {error:#}"));
         } else {
             load_console::print_line("  ✔ 菜单选中项 Hook 已安装");
+        }
+
+        if let Err(error) = emblem_hud::install() {
+            log::warn!("emblem HUD: keeping vanilla behavior: {error:#}");
         }
 
         let overlay_disabled = path
@@ -517,6 +532,7 @@ fn process_input(input_handler: *mut game::InputHandler, arg: usize) -> usize {
     };
 
     // Diagnostic only, and a no-op unless `facing_probe.enable` exists.
+    features::facing_probe::movement::disarm();
     features::facing_probe::tick();
 
     if GAMEPLAY_LOGIC_ENABLED.load(Ordering::Acquire) && !crate::ui::overlay_open() {
