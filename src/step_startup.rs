@@ -20,6 +20,17 @@ const FILES: [&str; 4] = [
     "chr/c0000.behbnd.dcx",
     "action/script/c0000_transition.hks",
 ];
+const NATIVE_FILES: [&str; 7] = [
+    "param/gameparam/gameparam.parambnd.dcx",
+    "event/common.emevd.dcx",
+    "msg/zhocn/item.msgbnd.dcx",
+    "msg/zhotw/item.msgbnd.dcx",
+    "msg/engus/item.msgbnd.dcx",
+    "msg/jpnjp/item.msgbnd.dcx",
+    "msg/thath/item.msgbnd.dcx",
+];
+pub(crate) const NATIVE_CONFIG: &str = "BI-native/pwsh.txt";
+const MERGER: &str = include_str!("../tools/ashina_step/build_native_skills.ps1");
 const STAMP: &str = "battle_instinct_step.stamp";
 
 fn target(game: &Path, s: &str) -> Result<PathBuf> {
@@ -44,6 +55,20 @@ fn fingerprint(game: &Path, mods: &Path) -> Result<String> {
     }
     for name in FILES {
         fs::read(mods.join(name))?.hash(&mut h);
+    }
+    if game.join(NATIVE_CONFIG).try_exists()? {
+        MERGER.hash(&mut h);
+        for name in NATIVE_FILES {
+            let file = mods.join(name);
+            name.hash(&mut h);
+            if file.try_exists()? {
+                fs::read(file)?.hash(&mut h);
+            } else if name.starts_with("msg/") && !game.join(name).try_exists()? {
+                "unavailable language".hash(&mut h);
+            } else {
+                bail!("missing native resource {name}");
+            }
+        }
     }
     Ok(format!("{:016x}\n{}", h.finish(), mods.display()))
 }
@@ -89,15 +114,56 @@ pub(crate) fn move_new(src: &Path, dest: &Path) -> std::io::Result<()> {
     unsafe { MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr())) }.map_err(std::io::Error::other)
 }
 
+// Run only against a staging directory. publish() validates the snapshots
+// against live files and commits actions, events, params and text together.
+fn prepare_skills(game: &Path, mods: &Path, stage: &Path) -> Result<()> {
+    let helper = game.join("BI-native");
+    let shell = fs::read_to_string(game.join(NATIVE_CONFIG))?;
+    let script = stage.join("skills.ps1");
+    fs::write(&script, MERGER)?;
+    let report = fs::OpenOptions::new()
+        .append(true)
+        .open(game.join("battle_instinct_step.log"))?;
+    let status = Command::new(shell.trim())
+        .current_dir(game)
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::null())
+        .stdout(report.try_clone()?)
+        .stderr(report)
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(&script)
+        .arg("-Game")
+        .arg(game)
+        .arg("-Mods")
+        .arg(mods)
+        .arg("-Stage")
+        .arg(stage)
+        .arg("-OutputDir")
+        .arg(stage.join("native"))
+        .arg("-LibraryDir")
+        .arg(&helper)
+        .arg("-Defs")
+        .arg(&helper)
+        .status()?;
+    ensure!(status.success(), "native skills conflict; see battle_instinct_step.log");
+    fs::remove_file(script)?;
+    Ok(())
+}
+
 fn publish(stage: &Path, mods: &Path) -> Result<usize> {
     let pending = stage.join("pending");
     let new = fs::read_to_string(stage.join("new-files.txt"))?;
     let mut edits = Vec::new();
-    for name in FILES {
+    for name in FILES.into_iter().chain(NATIVE_FILES) {
         let dest = mods.join(name);
-        let src = pending.join(name);
+        let native = NATIVE_FILES.contains(&name);
+        let src = if native {
+            stage.join("native").join(name)
+        } else {
+            pending.join(name)
+        };
         if !src.try_exists()? {
-            ensure!(dest.is_file(), "missing resource: {name}");
+            ensure!(native || dest.is_file(), "missing resource: {name}");
             continue;
         }
         let original = stage.join(name);
@@ -150,6 +216,9 @@ fn install(game: &Path) -> Result<usize> {
         return Err(e);
     }
     let mods = target(game, &fs::read_to_string(stage.join("target.txt"))?)?;
+    if game.join(NATIVE_CONFIG).try_exists()? {
+        prepare_skills(game, &mods, &stage)?;
+    }
     let count = publish(&stage, &mods)?;
     if count == 0 {
         for name in ["target.txt", "new-files.txt"] {
@@ -204,6 +273,25 @@ mod tests {
         for bad in [r"D:\Game", r"D:\Game\..\mods", r"D:\Game2\mods", r"C:\mods"] {
             assert!(target(root, bad).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable pre-passive native patch with all five languages available"]
+    fn native_upgrade_and_repair() -> Result<()> {
+        let root = PathBuf::from(std::env::var_os("BI_STEP_FIXTURE").context("BI_STEP_FIXTURE")?);
+        ensure!(root.join("sekiro.exe").metadata()?.len() == 0 && root.join("test-only").exists());
+        let common = root.join("mods/event/common.emevd.dcx");
+        let old = fs::read(&common)?;
+        assert_eq!(install(&root)?, NATIVE_FILES.len());
+        let patched = fs::read(&common)?;
+        assert_ne!(old, patched);
+        assert_eq!(install(&root)?, 0);
+        fs::remove_file(root.join(STAMP))?;
+        assert_eq!(install(&root)?, 0);
+        fs::write(&common, old)?;
+        assert_eq!(install(&root)?, 1);
+        assert_eq!(fs::read(common)?, patched);
+        Ok(())
     }
 
     #[test]

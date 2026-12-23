@@ -2,22 +2,48 @@
 
 ## 可选的复兴原生技能栏补丁（待实机验收）
 
-公共事件 16161981 随公共构造事件启动，检查当前角色的「苇名流秘籍」（贵重物品 2922）。持有时补发缺少的技能 680、690，未持有时移除已有的侧身虚拟武器 675000、676000。之后等待秘籍持有状态变化。换档后重新判断，不共享技能归属。
+两个公共事件各自等待一本秘籍，读档时已有秘籍也会触发。只补发缺少的技能，不移除既有技能或消耗秘籍。
 
-保留 mods/event/bi-ashina-book.flag。DLL 根据此标记启用秘籍检查，每次使用 F6/F7、从技能栏打开侧身设置或触发侧身组合时读取当前背包。无秘籍时保留绑定但不释放。单独安装基础动作包不带此标记。
+| 秘籍 | 公共事件 | 检查与发放 |
+|---|---|---|
+| 苇名流秘籍 2922 | 16161981 | 分别检查虚拟武器 675000、676000，补发技能 680、690 |
+| 秘传·苇名无心流秘籍 2924 | 16161982 | 已有一心虚拟武器 673000、武技 6100 或原生奖励物品 2462 时跳过，否则发放技能 660 |
 
-游戏会保存技能归属，安装前请备份存档。两项均使用流派招式分类和苇名十字斩图标，acquireWeaponId 为 -1。选中后按 F，通过 res/skillparam_uid_map.tsv 关联原有的 9901、9902，不切换武技槽。
+原生模式下 F6/F7 和侧身搓招按当前角色已学的左右侧身分别判断。换档保留按键配置。技能栏使用苇名十字斩图标，选中后按 F 配置，不切换武技槽。基础动作包独立安装时不要求习得技能。
 
-在仓库根目录使用 PowerShell 7.2+，从未加此补丁的复兴 mods 生成独立输出。脚本依赖本机 SoulsFormats 和 Smithbox SDT 参数定义，可用 -LibraryDir 和 -Defs 指定路径。只合并已有的受支持语言包。遇到编号冲突时停止。
+### 常时效果
+
+公共事件 16161983 在每次载入角色后补齐缺少的开局效果，然后等待持有血烟术（物品 2100，奖励表 2080）。首胜天守阁弦一郎获得血烟术时发放心流，已有血烟术的旧档在加载时补发。其他模组若改变血烟术的取得时机，心流也会跟随变化。
+
+| 名称 | 技能 / 虚拟武器 | 取得条件 | 图标来源 |
+|---|---|---|---|
+| 纸人替伤 | 606 / 660900 | 开局 | 忍者之恶业·身业 |
+| 夺魄 | 607 / 661000 | 开局 | 躯干吐息·阳 |
+| 心流 | 608 / 661100 | 持有血烟术 | 流水 |
+
+三项技能只复用图标，不继承图标来源的效果。纸人替伤和夺魄沿用现有纸人减伤和忍杀造纸设置。如果使用事件 16161888 发放纸人，应保持 DLL 的忍杀造纸关闭，避免重复。原生模式在处理弹反前检查当前角色的心流技能，未习得时不会叠层或减免躯干伤害。
+
+### 本地安装与更新
+
+在游戏关闭时备份游戏文件和存档。需安装基础动作包及 AshinaStep.exe。用 PowerShell 7.2+ 在仓库根目录构建并配置本地依赖，示例中的游戏目录需按实际安装位置调整。
 
 ```powershell
-./tools/ashina_step/build_native_skills.ps1 -Mods 'D:/game/steam/steamapps/common/Sekiro/mods' -OutputDir ./target/native-step-new
+$game = 'D:/game/steam/steamapps/common/Sekiro'
+$helper = Join-Path $game 'BI-native'
+New-Item -ItemType Directory -Force -Path $helper
+Copy-Item 'tools.must-gitignore/3-DSA 4.9.9/SoulsFormats.dll' $helper
+$defs = 'Smithbox/src/Smithbox.Data/Assets/PARAM/SDT/Defs'
+Copy-Item "$defs/SkillParam.xml","$defs/EquipParamWeapon.xml","$defs/ItemLotParam.xml" $helper
+Set-Content "$helper/pwsh.txt" (Get-Command pwsh).Source
 cargo build --release
+if ($LASTEXITCODE -eq 0) { Copy-Item target/release/sekiro_battle_instinct.dll "$game/dinput8.dll" }
 ```
 
-退出游戏并备份对应文件，将输出目录内容合并到 mods，将 target/release/sekiro_battle_instinct.dll 作为游戏目录的 dinput8.dll。更新复兴后从新版基础文件重新生成。回退时还原 DLL、参数、事件及文本包，并移除本补丁新增的 bi-ashina-book.flag。若需还原技能归属，恢复安装前的对应存档会丢失之后的进度。
+启动时按 ModEngine 配置检测目录及文件。变化时 DLL 调用内嵌的 build_native_skills.ps1 生成差异，连同动作补丁一起检查、备份并发布。缺少覆盖文件时从游戏目录中解包的原版资源生成，支持简中、繁中、英文、日文和泰文。无法取得基础参数或公共事件、编号冲突时停止，查看 battle_instinct_step.log。首次合并若晚于游戏资源加载，请重启。更新 PowerShell 路径时同步更新 pwsh.txt。
 
-实机需验证未领过侧身且无秘籍的存档在取得秘籍前没有侧身，取得后无需重载即可看到两项。持有秘籍的旧档应在加载后补齐。检查「Esc → 技能 → 流派招式」的两行名称、说明、按 F 分别保存、重新读档无重复发放、原武技槽和普通垫步保持不变。
+只识别并迁移本项目已知的旧版移除循环。旧标记 mods/event/bi-ashina-book.flag 已停用。回退时退出游戏，还原 DLL、事件、参数、文本并移除本次新增文件。存档会保存技能，恢复旧存档会丢失之后的进度。
+
+实机验收覆盖两本秘籍的不同获得顺序、旧档补发、已学一心不重复发放、无秘籍的已学角色保留侧身、左右侧身分别配置和换档。
 
 ## 基础动作包的游玩与安装
 
