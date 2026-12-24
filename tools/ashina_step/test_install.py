@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as d:
                     archive.extract("AshinaStep.exe", root)
                 else:
                     assert {item.filename for item in archive.infolist() if not item.is_dir()} == {
-                        "mods/param/gameparam/gameparam.parambnd.dcx", "AshinaStep.exe", "README.txt", "auto_alt_tab.ps1", "battle_instinct.cfg",
+                        "mods/param/gameparam/gameparam.parambnd.dcx", "AshinaStep.exe", "README.txt", "battle_instinct.cfg",
                         "dinput8.dll", "dinput8_modengine.dll", "modengine.ini", "version.dll",
                     }
                     assert archive.read("mods/param/gameparam/gameparam.parambnd.dcx") == Path("third_party/gameparam/gameparam.parambnd.dcx").read_bytes()

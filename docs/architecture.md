@@ -91,9 +91,8 @@
 - Combat hooks (`process_input`, damage reaction, menu dialog) stay enabled.
 - Use it to distinguish overlay/Present-path stutter from the game/Windows exclusive-fullscreen path: if the stutter disappears, investigate the overlay; if it remains, the display path is responsible.
 
-## 自动 Alt+Tab 窗口重置
+## 启动时刷新显示状态
 
-- 启动完成后 6 秒，后台线程找到当前进程的 `CSclass` 窗口，执行一次 `SW_MINIMIZE` -> 300ms -> `SW_RESTORE` + `SetForegroundWindow`。
-- 效果等价于手动 Alt+Tab 切出再切回，用于打破 Sekiro 独占全屏下的显示通路卡顿。
-- 默认启用；游戏目录放 `disable_auto_alt_tab.enable` 可关闭。
-- 不修改帧率上限、Present 同步参数或显示刷新率，只改变窗口前后台状态。
+- 首次检测到玩家输入处理和角色数据后等待约 10 秒。随后最多等待 30 秒，在游戏处于前台、窗口可见且编辑器关闭时触发一次。
+- 游戏窗口线程连续处理两条 WM_SIZE 消息，先通知最小化，再按当前客户区尺寸通知恢复。游戏自行处理显示资源。Mod 不切换前台，不实际最小化，不修改帧率和刷新率。
+- 游戏目录放置 `disable_auto_alt_tab.enable` 或 `disable_d2.enable` 可关闭。依赖输入与窗口 Hook，关闭 overlay 也会停用。旧版 PowerShell 切窗脚本不再使用。

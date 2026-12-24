@@ -441,6 +441,9 @@ fn install_wndproc(hwnd: HWND) {
 }
 
 unsafe extern "system" fn game_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if crate::display_reset::dispatch(hwnd, msg) {
+        return LRESULT(0);
+    }
     let open = super::overlay_open();
     if !open && super::native::enabled() && super::native::input(hwnd, msg, wparam, lparam) {
         return LRESULT(0);

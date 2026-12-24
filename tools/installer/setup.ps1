@@ -17,7 +17,7 @@ $menus=@('menu/02_200_mainmenu.gfx','menu/02_202_equipweaponselect.gfx')
 $native=@($param,'event/common.emevd.dcx')
 foreach ($locale in 'zhocn','engus','zhotw','thath','jpnjp') { $native+="msg/$locale/item.msgbnd.dcx" }
 $actions=@('chr/c0000_a000_hi.anibnd.dcx','chr/c0000.anibnd.dcx','chr/c0000.behbnd.dcx','action/script/c0000_transition.hks')
-$rootFiles=@('BI-Setup.exe','version.dll','dinput8.dll','dinput8_modengine.dll','modengine.ini','auto_alt_tab.ps1',$cfg,'BI-data/ids.txt')
+$rootFiles=@('BI-Setup.exe','version.dll','dinput8.dll','dinput8_modengine.dll','modengine.ini',$cfg,'BI-data/ids.txt')
 $changes=[ordered]@{}
 $observed=@{}
 $watch=@{}
@@ -164,6 +164,13 @@ function Merge {
     $map="$work/map.json"
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     if ($state.maps[$mods]) { $state.maps[$mods] | ConvertTo-Json | Set-Content -LiteralPath $map }
+    # Retire only an unchanged helper created by this installer. Publish backs it up.
+    $helper='auto_alt_tab.ps1'
+    $record=$state.files[$helper]
+    if ($record -and $record.original -eq '-' -and (Observe $helper) -eq $record.hash) {
+        Queue $helper $null
+        $state.files.Remove($helper)
+    }
     foreach ($name in $rootFiles) {
         $watch[$name]=$true
         if ($name -in $cfg,'BI-data/ids.txt',$iniName,$proxyName,$engineName) { continue }
@@ -171,7 +178,6 @@ function Merge {
         $hash=Observe $name
         if ($hash -ne '-') {
             if ($hash -eq (Digest $source)) { continue }
-            if ($name -eq 'auto_alt_tab.ps1' -and $hash -ne $state.files[$name].hash) { continue }
             if ($hash -ne $legacy[$name] -and $hash -ne $state.files[$name].hash) {
                 throw "已有其他组件，无法安全替换 / File conflict: $name"
             }
@@ -340,7 +346,7 @@ try {
     if ($state.version -ne 2 -or ($installed -and ($state.watchFile -ne $watchName -or $state.lang -notin 'zh','en' -or !$state.files.Count -or !$state.maps.Count -or !$state.batches.Count)) -or
         $state.files -isnot [Collections.IDictionary] -or $state.maps -isnot [Collections.IDictionary] -or
         $state.batches -isnot [Collections.IDictionary] -or $state.directories -isnot [Collections.IDictionary]) { throw '安装日志损坏' }
-    $allowed=$rootFiles.Clone()
+    $allowed=$rootFiles + @('auto_alt_tab.ps1') # legacy journals
     foreach ($dir in $state.maps.Keys) {
         LocalPath $dir | Out-Null
         foreach ($rel in ($actions+$native+$menus)) { $allowed+="$dir/$rel" }

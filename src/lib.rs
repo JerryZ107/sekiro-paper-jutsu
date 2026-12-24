@@ -6,6 +6,7 @@ mod cfg_meta;
 mod config;
 mod core;
 mod device;
+mod display_reset;
 mod emblem_hud;
 mod features;
 mod frame;
@@ -28,7 +29,6 @@ mod skill_page;
 mod step_effect;
 mod step_startup;
 mod ui;
-mod window_focus_script;
 
 use core::Mod;
 use std::{
@@ -535,6 +535,9 @@ fn modify(path: &Path) {
                 ));
             }
         }
+        if !overlay_disabled && let Some(dir) = path.parent() {
+            display_reset::arm(dir);
+        }
         init_step(10, "enabling MinHook hooks");
         if let Err(error) = MinHook::enable_all_hooks() {
             log::error!("Failed to enable MinHook hooks: {error:?}");
@@ -543,9 +546,6 @@ fn modify(path: &Path) {
             log::warn!("Paper Jutsu hook enabled (process_input={process_input_hook_ready}).");
         }
 
-        if let Some(game_dir) = path.parent() {
-            window_focus_script::launch_if_available(game_dir);
-        }
         Ok::<_, anyhow::Error>(())
     })();
 
@@ -567,6 +567,7 @@ fn process_input(input_handler: *mut game::InputHandler, arg: usize) -> usize {
     };
 
     features::facing_probe::movement::disarm();
+    display_reset::tick();
     features::facing_probe::attack_turn::disarm();
     // Drop the prior frame's hold before tick can snap a normal attack's starting yaw.
     if input_handler.action & action::ATTACK != 0 && core::plain_attack_input(input_handler.action) {

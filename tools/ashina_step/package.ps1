@@ -17,7 +17,7 @@ foreach ($lang in 'zh','en') {
     New-Item -ItemType Directory -Path $stage | Out-Null
     Copy-Item -LiteralPath $exe -Destination $stage
     Copy-Item -LiteralPath "$PSScriptRoot/install-$lang.txt" -Destination "$stage/README.txt"
-    foreach ($name in 'dinput8.dll','battle_instinct.cfg','dinput8_modengine.dll','modengine.ini','version.dll','auto_alt_tab.ps1') {
+    foreach ($name in 'dinput8.dll','battle_instinct.cfg','dinput8_modengine.dll','modengine.ini','version.dll') {
         Copy-Item -LiteralPath "$dist/$name" -Destination $stage
     }
     New-Item -ItemType Directory -Path "$stage/mods/param/gameparam" | Out-Null

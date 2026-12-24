@@ -153,7 +153,7 @@ flowchart TD
 | [action.rs](../src/action.rs) | Sekiro action bitfields 助手（`strip_input` / `or_input`） |
 | [hook_util.rs](../src/hook_util.rs) | MinHook 重试封装 `create_hook_with_retry` |
 | [boot.rs](../src/boot.rs) / [load_console.rs](../src/load_console.rs) / [logger.rs](../src/logger.rs) / [cfg_meta.rs](../src/cfg_meta.rs) | 启动诊断、加载控制台、日志、cfg 元信息 |
-| [window_focus_script.rs](../src/window_focus_script.rs) | 启动后调用 `tools/auto_alt_tab.ps1` |
+| [display_reset.rs](../src/display_reset.rs) | 进入游戏后一次性发送最小化与恢复尺寸通知 |
 
 ### `version.dll` crate
 
@@ -167,7 +167,6 @@ flowchart TD
 | [param_probe.ps1](../tools/param_probe.ps1) | gameparam 只读探测：list / rows / show / refs / diff |
 | [patch_paper_params.ps1](../tools/patch_paper_params.ps1) | 纸人 param 一次性补丁（`-Apply` / `-Revert`），被 `version::paper_auto` 嵌入 |
 | [emevd_probe/Program.cs](../tools/emevd_probe/Program.cs) | EMEVD（地图事件脚本）只读查 id / 打印事件指令流 |
-| [auto_alt_tab.ps1](../tools/auto_alt_tab.ps1) | 启动后窗口重置（Alt+Tab 等价），由 `window_focus_script.rs` 启动 |
 | [make_bat.ps1](../tools/make_bat.ps1) | 生成自解压一键脚本 |
 | [sek_probe.py](../tools/sek_probe.py) | 只读进程内存字段探针 |
 | [sek_inject.py](../tools/sek_inject.py) | 游戏运行中的外部写入实验（单机校准用） |

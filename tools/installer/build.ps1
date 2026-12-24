@@ -20,6 +20,7 @@ function Add-Payload($src,$name) {
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,[IO.Path]::GetFullPath($src),$name,'Fastest') | Out-Null
 }
 try {
+    $archive.GetEntry('auto_alt_tab.ps1')?.Delete()
     if (!$ReusePayload) {
         foreach ($f in Get-ChildItem -LiteralPath $PSHOME -File -Recurse) {
             $rel=[IO.Path]::GetRelativePath($PSHOME,$f.FullName).Replace('\','/')
@@ -58,7 +59,7 @@ try {
     Add-Payload 'res/battle_instinct_zh.cfg' 'zh.cfg'
     Add-Payload 'res/battle_instinct.cfg' 'en.cfg'
     Add-Payload 'tools/installer/loader.ps1' 'loader.ps1'
-    foreach ($file in 'tools/auto_alt_tab.ps1','tools/patch_paper_params.ps1','tools/ashina_step/build_native_skills.ps1','third_party/modengine/dinput8_modengine.dll','third_party/modengine/modengine.ini','tools/installer/setup.ps1','THIRD_PARTY_NOTICES.md') {
+    foreach ($file in 'tools/patch_paper_params.ps1','tools/ashina_step/build_native_skills.ps1','third_party/modengine/dinput8_modengine.dll','third_party/modengine/modengine.ini','tools/installer/setup.ps1','THIRD_PARTY_NOTICES.md') {
         Add-Payload $file (Split-Path $file -Leaf)
     }
 } finally { $archive.Dispose() }
