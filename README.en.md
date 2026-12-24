@@ -1,10 +1,10 @@
-# Paper Jutsu
+# SPIRIT JUTSU
 
-<h4>所谓纸人术，乃是生死间淬炼之本能，于战斗中不断磨砺的獠牙。<br>An instinct tempered between life and death. A fang honed in battle.</h4>
+<h4>所谓魄术，乃是生死间淬炼之本能，于战斗中不断磨砺的獠牙。<br>An instinct tempered between life and death. A fang honed in battle.</h4>
 
 [简体中文](README.md) | **English**
 
-![Paper Jutsu demo](demo.gif)
+![SPIRIT JUTSU demo](demo.gif)
 
 A personal fork of [dec32/sekiro-battle-instinct](https://github.com/dec32/sekiro-battle-instinct), focused on paper-doll damage mitigation and more flexible keybinding configuration. The in-game UI architecture is inspired by [kargoshakar/SekiroImGuiCustom](https://github.com/kargoshakar/SekiroImGuiCustom).
 
@@ -18,7 +18,7 @@ With `movement realign` enabled, unlocked movement and directional steps face th
 
 Combat arts can now be freely rebound. Go to **Skills → Combat Arts**, highlight a combat art, and press `F` to open the keybinding editor.
 
-**Ashina Left Sidestep** and **Ashina Right Sidestep** are available on new and existing saves without using the equipped combat-art slot. Open the pause menu with `Esc`, then press `F6` to configure the left step or `F7` for the right step. Save a separate two- or three-input combo for each side, such as Left + Block and Right + Block. There are no default binds. Both moves work on the ground and face the target when locked on. Keep Left + Dodge and Right + Dodge unbound to preserve the standard steps.
+**Ashina Left Sidestep** and **Ashina Right Sidestep** unlock after obtaining the corresponding text on new or existing saves. Neither uses the equipped combat-art slot. Open the pause menu with `Esc`, then press `F6` to configure the left step or `F7` for the right step. Save a separate two- or three-input combo for each side, such as Left + Block and Right + Block. There are no default binds. Both moves work on the ground and face the target when locked on. Keep Left + Dodge and Right + Dodge unbound to preserve the standard steps.
 
 Binds live in `battle_instinct_keybinds.json` at the game root. The release excludes personal profiles. **do not let an update overwrite that file if you customised your keys**. The in-game editor can create / rename / delete / apply multiple keybind saves: each save is one `battle_instinct_keybinds*.json` file at the game root, and `battle_instinct_keybinds.current` points at the active one. If the JSON is missing, the MOD creates an empty one. `battle_instinct.cfg` only supplies names and parameters, never combo binds.
 
@@ -102,22 +102,25 @@ deathblow paper threshold: 10000
 
 ## 2. Download and Installation
 
-### Download
+### Windows installer
 
-| Edition | Download |
-| --- | --- |
-| Simplified Chinese | [battle-instinct_zh.zip](https://github.com/JerryZ107/sekiro-paper-jutsu/releases/download/nightly/battle-instinct_zh.zip) |
-| English | [battle-instinct_en.zip](https://github.com/JerryZ107/sekiro-paper-jutsu/releases/download/nightly/battle-instinct_en.zip) |
+1. Close Sekiro and run `SpiritJutsu-Setup.exe` outside the game folder. Select a detected `sekiro.exe` or use **Browse**.
+2. Select **English** or **简体中文** and click **Install**. Run it again to switch the mod interface language. Native item and skill text follows the game language.
+3. Start the game normally. Keep `BI-install.json`, `BI-Setup.exe`, `BI-data` and `BI-backups` next to `sekiro.exe`. The startup check follows the active ModEngine directory and merges changed resources. Restart once more if the game already loaded older files.
 
-The English release includes an English in-game key configuration UI. Set `# ui language: zh` or `# ui language: en` at the top of `battle_instinct.cfg` to switch the UI language.
+The installer preserves custom settings and key bindings, backs up existing files and allocates available skill, passive and UI IDs. Incompatible resources stop the merge. See `BI-setup.log` in the game folder.
 
-See [GitHub Releases](https://github.com/JerryZ107/sekiro-paper-jutsu/releases) for all versions and updates.
+### Other loaders
 
-### Installation
+The installer backs up the original `dinput8.dll`. It keeps ModEngine as `dinput8_modengine.dll` and other native x64 proxies as `dinput8_other.dll`, adding a numeric suffix if needed. Proxies that require their original filename may be incompatible. If another mod replaces the entry DLL, close Sekiro and run **Install** again.
 
-1. Exit Sekiro and copy the full archive's contents beside `sekiro.exe`. Preserve custom settings and resolve any loader DLL conflicts first.
-2. Start the game normally. Leave `AshinaStep.exe` in place. Battle Instinct loads ModEngine immediately, then checks the active mod files in the background, backs up originals and appends the moves. Unchanged files are skipped. Unsupported formats or conflicting IDs stop the update. See the [installation and rollback notes](tools/ashina_step/install-en.txt).
-3. The full archive includes a Resurrection-based spirit emblem bundle at mods/param/gameparam/gameparam.parambnd.dcx. Skip this file if another mod already supplies it. Paper Jutsu can update spirit emblem fields in an existing bundle. Disable the paper cap feature in `battle_instinct.cfg` before launch to keep the original rules.
+In an existing `modengine.ini`, setup enables the override directory, disables UXM loading, and supplies `\mods` only for a missing or empty directory. It keeps the original chain path and other settings. Uninstall restores the original proxy and reverses identifiable INI changes while preserving later edits.
+
+### Uninstall
+
+Close the game. Run the original installer outside the game folder, select the same executable and click **Uninstall**. Only changes recorded for that installation are reversed. An earlier manual installation will be restored. Setup removes verified installation backups and empty directories it created. It preserves personal bindings and custom settings. If `BI-install.json` is missing, uninstall stops. To migrate an older `BI-data/install.json`, run **Install** once before uninstalling. If shared resources changed after installation, setup stops before overwriting them.
+
+Older archives are on [GitHub Releases](https://github.com/JerryZ107/sekiro-paper-jutsu/releases).
 
 ## 3. Credits
 

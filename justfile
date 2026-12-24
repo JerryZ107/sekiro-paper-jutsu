@@ -2,6 +2,13 @@
     cargo build {{args}}
     cp "./target/debug/sekiro_battle_instinct.dll" "C:/Program Files (x86)/Steam/steamapps/common/Sekiro/dinput8.dll"
 
+# Build the bilingual, incremental Windows installer.
+installer:
+    pwsh -NoProfile -File ./tools/installer/build.ps1
+
+installer-test: installer
+    pwsh -NoProfile -File ./tools/installer/test.ps1
+
 logs:
     tail -f "C:/Program Files (x86)/Steam/steamapps/common/Sekiro/battle_instinct.log"
 

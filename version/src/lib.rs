@@ -8,6 +8,8 @@ mod boot;
 mod cfg_meta;
 #[path = "../../src/load_console.rs"]
 mod load_console;
+#[path = "../../src/mod_path.rs"]
+mod mod_path;
 mod paper_auto;
 
 use std::{ffi::c_void, mem, os::windows::ffi::OsStringExt, path::PathBuf, sync::OnceLock, thread};

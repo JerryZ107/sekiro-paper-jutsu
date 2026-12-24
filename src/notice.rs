@@ -1,7 +1,5 @@
 use windows::{
-    Win32::UI::WindowsAndMessaging::{
-        MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
-    },
+    Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW},
     core::PCWSTR,
 };
 
@@ -12,7 +10,7 @@ fn wide(text: &str) -> Vec<u16> {
 /// The file write succeeded, but the running process loaded the old player
 /// animation table. This is confirmed by the runtime resource probe.
 pub(super) fn sidestep_ineffective_this_session() {
-    let title = wide("纸人术 · 侧身提示");
+    let title = wide("魄术 · 侧身提示");
     let text = wide(
         "检测到侧身在本次启动中没有生效。\n\n\
          原因：新 mod 覆盖了动作文件，后台修补完成时游戏已经加载了旧的动作资源；\
@@ -33,7 +31,7 @@ pub(super) fn sidestep_ineffective_this_session() {
 /// Called from the startup worker only when the append actually failed.
 /// A successful late write is not a confirmed failure for this session, so it stays log-only.
 pub(super) fn sidestep_append_failed(reason: &str) {
-    let title = wide("纸人术 · 侧身提示");
+    let title = wide("魄术 · 侧身提示");
     let text = wide(&format!(
         "侧身在本次启动中未生效：后台增量追加失败，没有成功写入。\n\n\
          原因：{reason}\n\n\
@@ -48,6 +46,38 @@ pub(super) fn sidestep_append_failed(reason: &str) {
             PCWSTR::from_raw(text.as_ptr()),
             PCWSTR::from_raw(title.as_ptr()),
             MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND,
+        );
+    }
+}
+
+pub(super) fn restart_required(loader: bool) {
+    let title = wide("魄术 · SPIRIT JUTSU");
+    let text = wide(if loader {
+        "已修复加载器或 modengine.ini，请重新启动游戏以生效。"
+    } else {
+        "已合并游戏资源，当前进程可能已读取旧文件。请重新启动游戏以启用更新后的技能和菜单。"
+    });
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR::from_raw(text.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            MB_OK | MB_SETFOREGROUND,
+        );
+    }
+}
+
+pub(super) fn merge_failed(reason: &str) {
+    let title = wide("魄术 · SPIRIT JUTSU");
+    let text = wide(&format!(
+        "自动合并已停止 / Automatic merge stopped.\n{reason}\nBI-setup.log"
+    ));
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR::from_raw(text.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
         );
     }
 }

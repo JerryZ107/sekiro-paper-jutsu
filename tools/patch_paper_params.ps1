@@ -52,8 +52,8 @@ function Test-EnvFlag([string]$name) {
     $v = [Environment]::GetEnvironmentVariable($name)
     return ($v -and ($v.Trim() -match '^(1|true|yes|on)$'))
 }
-if (-not $Revert -and (Test-EnvFlag 'PAPERDOLL_REVERT')) { $Revert = $true }
-if (-not $Force  -and (Test-EnvFlag 'PAPERDOLL_FORCE'))  { $Force  = $true }
+if (-not $Auto -and -not $Revert -and (Test-EnvFlag 'PAPERDOLL_REVERT')) { $Revert = $true }
+if (-not $Auto -and -not $Force  -and (Test-EnvFlag 'PAPERDOLL_FORCE'))  { $Force  = $true }
 
 if ($Lang -notin @('en', 'zh')) {
     $Lang = if ((Get-Culture).TwoLetterISOLanguageName -eq 'zh') { 'zh' } else { 'en' }
@@ -152,14 +152,12 @@ if (-not $ParamFile) {
 }
 if ($gameDir) {
     $modEngineDlls = Get-ChildItem -Path $gameDir -Filter 'dinput8_*.dll' -File -ErrorAction SilentlyContinue
-    if (-not $modEngineDlls) {
+    if (-not $modEngineDlls -and !$Auto) {
         Write-Warning $T.modEngineMissing
     }
 }
 $driftTouched = $false
 $keyMap = @{
-  '纸人上限功能'            = 'CapFixOn'
-  'paper cap fix'           = 'CapFixOn'
   '初始纸人'                = 'InitialPaper'
   '纸人初始上限'            = 'BaseCap'
   '纸人基础上限'            = 'BaseCap'
@@ -187,7 +185,6 @@ if ($UseCfg -and (Test-Path $CfgFile)) {
         if ($num -match '^-?\d+$') {
           $v = [int]$num
           switch ($keyMap[$k]) {
-            'CapFixOn'      { $capFixOn = $v }
             'InitialPaper'  { $InitialPaper  = $v }
             'BaseCap'       { $BaseCap       = $v }
             'PerSkillBonus' { $PerSkillBonus = $v }
@@ -204,8 +201,11 @@ if ($UseCfg -and (Test-Path $CfgFile)) {
 # 「纸人上限功能: 开/关」是文字开关，单独读一次（关 = 不写 param）
 $capFixOn = 1
 if ($CfgFile -and (Test-Path $CfgFile)) {
-    $swLine = Select-String -Path $CfgFile -Pattern '(纸人上限功能|paper cap fix)\s*[:：]' -Encoding UTF8 | Select-Object -First 1
-    if ($swLine -and ($swLine.Line -match '[:：]\s*(关|off|false|no)')) { $capFixOn = 0 }
+    foreach ($line in (Get-Content -LiteralPath $CfgFile -Encoding UTF8)) {
+        if ($line -match '^\s*#*\s*(纸人上限功能|paper cap fix)\s*[:：](.*)$') {
+            $capFixOn = [int]($Matches[2].Trim() -match '^(开|(?:1|on|true|yes|是)$)')
+        }
+    }
 }
 $doPaper = $Force -or ($capFixOn -ne 0)
 if (-not $Revert -and -not $doPaper) {
@@ -247,6 +247,7 @@ public static class PaperParams
                 byte[] raw = new byte[unc];
                 int read = 0, n;
                 while (read < unc && (n = ds.Read(raw, read, unc - read)) > 0) read += n;
+                if (read != unc) throw new InvalidDataException("Incomplete PARAM");
                 return raw;
             }
         }
@@ -439,6 +440,7 @@ $check = [PaperParams]::Expand([System.IO.File]::ReadAllBytes($ParamFile))
 $ce = [PaperParams]::Entries($check)
 Write-Host ''
 Write-Host ($T.ok -f $ParamFile, (Split-Path $bak -Leaf))
+if (![Linq.Enumerable]::SequenceEqual($check,$bnd)) { throw "PARAM round trip failed" }
 if ($doPaper) {
     $cg = [PaperParams]::Find($ce, 'EquipParamGoods.param')
     $cr = [PaperParams]::Find($ce, 'ResourceItemParam.param')

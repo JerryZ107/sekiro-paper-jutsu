@@ -97,6 +97,14 @@ fn skillparam_anchors() -> &'static HashMap<u32, u32> {
                 anchors.insert(display_id, uid);
             }
         }
+        let ids = crate::inventory::display_ids();
+        anchors.remove(&675000);
+        anchors.remove(&676000);
+        if crate::inventory::native_blocked() {
+            return anchors;
+        }
+        anchors.insert(ids[0], crate::config::ASHINA_SIDESTEP);
+        anchors.insert(ids[1], crate::config::ASHINA_RIGHT_SIDESTEP);
         anchors
     })
 }

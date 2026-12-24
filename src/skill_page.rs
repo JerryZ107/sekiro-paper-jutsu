@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     io::Write,
-    path::{Component, Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,115 +19,83 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
-fn directory(game: &Path, file: &str) -> Result<PathBuf> {
-    let ini = fs::read_to_string(game.join("modengine.ini"))?;
-    let mut found = None;
-    for line in ini.trim_start_matches('\u{feff}').lines() {
-        let Some((key, value)) = line.split(';').next().unwrap_or_default().split_once('=') else {
-            continue;
-        };
-        let value = value.trim().trim_matches('"');
-        match key.trim().to_ascii_lowercase().as_str() {
-            "loaduxmfiles" => ensure!(value == "0", "UXM overrides enabled"),
-            "usemodoverridedirectory" => ensure!(value == "1", "ModEngine override disabled"),
-            "modoverridedirectory" => ensure!(found.replace(value).is_none(), "duplicate override directory"),
-            _ => (),
-        }
-    }
-    let value = found.context("missing modOverrideDirectory")?;
-    let rel = value.strip_prefix(['\\', '/']).unwrap_or(value);
-    ensure!(
-        !rel.is_empty()
-            && !rel.contains([':', '"'])
-            && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_))),
-        "unsafe mod directory"
-    );
-    let mut path = game.to_owned();
-    for component in Path::new(rel).components().chain(Path::new(file).components()) {
-        path.push(component);
-        if path.try_exists()? {
-            ensure!(
-                !fs::symlink_metadata(&path)?.is_symlink() && path.canonicalize()?.starts_with(game.canonicalize()?),
-                "redirected mod path"
-            );
-        }
-    }
-    Ok(path)
+use crate::mod_path::directory;
+
+#[cfg(test)]
+fn install(game: &Path, on: bool) -> Result<()> {
+    install_files(game, on, &[FILE]).map(|_| ())
 }
 
-fn install(game: &Path, on: bool) -> Result<()> {
-    install_file(game, on, FILE)
-}
-fn install_file(game: &Path, on: bool, file: &str) -> Result<()> {
-    let transform = if file == PICKER {
-        crate::skill_gfx::transform_picker
-    } else {
-        transform
-    };
-    let path = directory(game, file)?;
-    let existed = path.try_exists()?;
-    if !on && !existed {
-        return Ok(());
-    }
-    let source = if existed { path.clone() } else { game.join(file) };
-    let input = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
-    let output = transform(&input, on)?;
-    if output == input && existed {
-        return Ok(());
-    }
-    ensure!(transform(&output, on)? == output, "GFX verification failed");
+fn install_files(game: &Path, on: bool, files: &[&'static str]) -> Result<usize> {
+    let mods = directory(game, "")?;
     let stage = game.join("BI-menu-backup").join(format!(
         "{}-{}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
         std::process::id()
     ));
-    fs::create_dir_all(stage.parent().unwrap())?;
-    fs::create_dir(&stage)?;
-    fs::write(stage.join("target.txt"), path.to_string_lossy().as_bytes())?;
-    if existed {
-        fs::write(stage.join(path.file_name().unwrap()), &input)?;
+    let mut additions = String::new();
+    let mut changed = Vec::new();
+    for &file in files {
+        let path = directory(game, file)?;
+        ensure!(path == mods.join(file), "Mod 目录发生变化");
+        let existed = path.try_exists()?;
+        if !on && !existed {
+            continue;
+        }
+        let source = if existed { path } else { game.join(file) };
+        let input = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
+        let patch = if file == PICKER {
+            crate::skill_gfx::transform_picker
+        } else {
+            transform
+        };
+        let output = patch(&input, on)?;
+        if existed && input == output {
+            continue;
+        }
+        ensure!(patch(&output, on)? == output, "GFX verification failed");
+        if changed.is_empty() {
+            fs::create_dir_all(stage.parent().unwrap())?;
+            fs::create_dir(&stage)?;
+            fs::create_dir(stage.join("menu"))?;
+            fs::create_dir_all(stage.join("pending/menu"))?;
+            fs::write(stage.join("target.txt"), mods.to_string_lossy().as_bytes())?;
+        }
+        if existed {
+            fs::write(stage.join(file), input)?;
+        } else {
+            additions.push_str(file);
+            additions.push('\n');
+        }
+        let mut f = fs::File::create_new(stage.join("pending").join(file))?;
+        f.write_all(&output)?;
+        f.sync_all()?;
+        changed.push(file);
     }
-    let pending = stage.join("pending.gfx");
-    let mut f = fs::File::create_new(&pending)?;
-    f.write_all(&output)?;
-    f.sync_all()?;
-    drop(f);
-    fs::create_dir_all(path.parent().unwrap())?;
-    ensure!(
-        directory(game, file)? == path && fs::read(&source)? == input,
-        "menu changed during preparation"
-    );
-    if existed {
-        fs::rename(&pending, &path)?
-    } else {
-        crate::step_startup::move_new(&pending, &path)?
+    if changed.is_empty() {
+        return Ok(0);
     }
-    log::info!(
-        "skill-page: {} -> {} bytes, backup {}",
-        input.len(),
-        output.len(),
-        stage.display()
-    );
-    Ok(())
+    fs::write(stage.join("new-files.txt"), additions)?;
+    for &file in &changed {
+        ensure!(directory(game, file)? == mods.join(file), "Mod 目录发生变化");
+    }
+    crate::step_startup::publish(&stage, &mods, changed)
 }
+
+pub fn activate_managed() {
+    ACTIVE.store(true, Ordering::Release);
+    PICKER_ACTIVE.store(true, Ordering::Release);
+}
+
 pub fn startup(game: &Path) {
     let on = game.join("skill_page.enable").is_file();
     if !on && !game.join("BI-menu-backup").is_dir() {
         return;
     }
-    match install(game, on) {
-        Ok(()) => {
-            match install_file(game, on, PICKER) {
-                Ok(()) => PICKER_ACTIVE.store(on, Ordering::Release),
-                Err(e) => {
-                    let msg = format!("选择装备菜单合并已停止，保留原文件。{e:#}");
-                    log::error!("{msg}");
-                    crate::load_console::print_line(&msg);
-                }
-            }
-            ACTIVE.store(on, Ordering::Release);
-            log::info!("skill-page: enabled={on}");
-        }
+    match install_files(game, on, &[FILE, PICKER]) {
+        Ok(0) if on && !crate::inventory::native_blocked() => activate_managed(),
+        Ok(n) if n > 0 && !crate::inventory::native_blocked() => crate::notice::restart_required(false),
+        Ok(_) => (),
         Err(e) => {
             let msg = format!("技能第三页合并已停止，保留当前菜单。{e:#}");
             log::error!("skill-page: {msg}");
@@ -190,6 +158,8 @@ mod tests {
                 format!("useModOverrideDirectory=1\nmodOverrideDirectory=\"\\custom{index}\""),
             )?;
             let dest = directory(&root, FILE)?;
+            assert!(install_files(&root, true, &[FILE, PICKER]).is_err());
+            assert!(!dest.exists(), "missing picker must not publish the main menu");
             install(&root, true)?;
             let merged = fs::read(&dest)?;
             let clean = transform(&base, false)?;

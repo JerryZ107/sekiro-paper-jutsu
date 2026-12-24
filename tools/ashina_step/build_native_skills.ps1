@@ -5,6 +5,8 @@ param(
     [Parameter(Mandatory)][string]$OutputDir,
     [string]$Game,
     [string]$Stage,
+    [string]$Mapping,
+    [string]$EventDir = "$Mods/event",
     [string]$LibraryDir = "$PSScriptRoot/../../tools.must-gitignore/3-DSA 4.9.9",
     [string]$Defs = "$PSScriptRoot/../../Smithbox/src/Smithbox.Data/Assets/PARAM/SDT/Defs"
 )
@@ -56,6 +58,137 @@ $icons = @(411000,411000,650000,660200,660800)
 $sort = @(6170,6180,8240,8250,8260)
 $path = 'param/gameparam/gameparam.parambnd.dcx'
 $b = [SoulsFormats.BND4]::Read((Read-Resource $path))
+$previousDescriptions = @{
+    660900 = @('受到重创时，消耗普通纸人抵消部分伤害。纸人不足时，减伤效果随之降低。', "受到重创时`n可消耗一定数量的纸人抵消部分伤害`n`n于鬼佛处祈祷`n体质特殊之人可视其聚拢周身残魄`n佛前施财，残魄便会附身`n`n天色渐晚`n鬼佛也会愈发贪婪", "受到重创时`n消耗一定数量的纸人`n抵消部分伤害的常时效果`n`n于鬼佛处祈祷`n体质特殊之人可视其聚拢周身残魄`n佛前施财，残魄便会附身`n`n天色渐晚`n鬼佛也会愈发贪婪")
+    661000 = @('忍杀敌人时，获得纸人。持有数已达上限时无法再获得。', "此为忍杀常时效果`n受戮者之残魄将化为纸人`n`n纸人是留恋现世的幻影`n故罪孽深重之人会附有更多纸人")
+    661100 = @('连续完美弹反可逐层减轻躯干负担。弹反失误或间隔过久，心流便会中断。', "成功弹开后的数秒内`n减轻躯干伤害的可累积之常时效果`n`n狼面对飞渡浮舟时领悟之心术`n即使与强者决斗`n一招一式皆有迹可循")
+}
+$passiveText = @{
+    zhocn = @(
+        @('纸人替伤', "受到重创时`n消耗一定数量的纸人`n抵消部分伤害的常时效果`n`n于鬼佛处祈祷`n体质特殊之人可见其聚拢残魄`n佛前施财，残魄便会附身`n`n天色渐晚`n鬼佛也会愈发贪婪"),
+        @('夺魄', "忍杀成功时`n获取纸人的常时效果`n`n纸人是留恋现世的幻影`n故罪孽深重之人会附有更多纸人`n`n杀戮无数的忍者`n身上将背负恶业活下去"),
+        @('心流', "成功弹开后的数秒内`n减轻躯干伤害的常时效果`n一旦失手，心流便会中断`n`n此为狼面对飞渡浮舟时领悟之心术`n纵使与强者决斗`n一招一式皆有迹可循")
+    )
+    zhotw = @(
+        @('紙人替傷','受到重創時，消耗普通紙人抵消部分傷害。紙人不足時，減傷效果隨之降低。'),
+        @('奪魄','忍殺敵人時，獲得紙人。持有數已達上限時無法再獲得。'),
+        @('心流','連續完美彈反可逐層減輕軀幹負擔。彈反失誤或間隔過久，心流便會中斷。')
+    )
+    engus = @(
+        @('Paper Ward','Spend ordinary Spirit Emblems to soften heavy blows. Fewer available emblems reduce the protection.'),
+        @('Soul Reap','Recover Spirit Emblems on a Deathblow, up to the carrying limit.'),
+        @('Flow','Consecutive perfect deflections reduce Posture damage. A missed deflection or a long pause breaks Flow.')
+    )
+    jpnjp = @(
+        @('形代の身代わり','大きなダメージを受ける時、通常の形代を消費し、ダメージを軽減する。'),
+        @('奪魄','忍殺により形代を所持上限まで回復できる。'),
+        @('心流','弾くたびに体幹への負担が減る。弾き損ねるか、間が空くと途切れる。')
+    )
+    thath = @(
+        @('ยันต์รับเคราะห์','ใช้ตราสัญลักษณ์วิญญาณเพื่อลดความเสียหายจากการโจมตีหนัก'),
+        @('ชิงวิญญาณ','ฟื้นตราสัญลักษณ์วิญญาณเมื่อสังหารด้วยการปลิดชีพ ไม่เกินจำนวนสูงสุด'),
+        @('จิตลื่นไหล','การปัดป้องต่อเนื่องจะลดความเสียหายต่อเกจท่าทาง')
+    )
+}
+function Get-SkillText($lang,$table,$i) {
+    if ($i -ge 2) {
+        $title,$body = $passiveText[$lang][$i-2]
+    } else {
+        $side = @('左','右')[$i]
+        $title = "苇名流·${side}侧身"
+        $body = "向${side}侧身，锁定时面向敌人。`n`n选中此招式，按 F 设置组合键。`n无需装备，不消耗纸人。"
+        if ($lang -eq 'zhotw') {
+            $title = "葦名流·${side}側身"
+            $body = "向${side}側身，鎖定時面向敵人。`n`n選中此招式，按 F 設定組合鍵。`n無需裝備，不消耗紙人。"
+        } elseif ($lang -eq 'jpnjp') {
+            $title = "葦名流・${side}身躱し"
+            $body = "${side}に身を躱す。`nF キーで操作を設定する。`n装備不要。形代を消費しない。"
+        } elseif ($lang -eq 'thath') {
+            $side = @('ซ้าย','ขวา')[$i]
+            $title = "อาชินะ · หลบไปทาง$side"
+            $body = "ก้าวหลบไปทาง$side`nกด F เพื่อตั้งค่าปุ่ม`nไม่ต้องสวมใส่และไม่ใช้ตราสัญลักษณ์วิญญาณ"
+        } elseif ($lang -eq 'engus') {
+            $side = @('Left','Right')[$i]
+            $title = "Ashina $side Sidestep"
+            $body = "Step to the $($side.ToLower()) while facing a locked target.`n`nPress F here to bind a combination.`nRequires no slot or Spirit Emblems."
+        }
+    }
+    $text = if ($table -eq 11) { $title } else { $body }
+    return $text
+}
+# Resolve a single display ID across all language bundles and PARAM references
+# before modifying any of them. Keep internal key-binding UIDs out of PARAM.
+$messages = @{}
+foreach ($lang in $passiveText.Keys) {
+    $resource = "msg/$lang/item.msgbnd.dcx"
+    if (!(Test-Path -LiteralPath "$Mods/$resource") -and !(Test-Path -LiteralPath "$Game/$resource")) { continue }
+    $bundle = [SoulsFormats.BND4]::Read((Read-Resource $resource))
+    foreach ($table in 11,21,25) {
+        $entry = $bundle.Files | Where-Object ID -eq $table
+        foreach ($line in [SoulsFormats.FMG]::Read($entry.Bytes).Entries) {
+            $key = [int]$line.ID
+            $messages[$key] += @(@{lang=$lang; table=$table; text=$line.Text})
+        }
+    }
+}
+function Read-Table($name) {
+    $member = $b.Files | Where-Object Name -like "*\$name.param"
+    $table = [SoulsFormats.PARAM]::Read($member.Bytes)
+    $table.ApplyParamdef([SoulsFormats.PARAMDEF]::XmlDeserialize("$Defs/$name.xml"))
+    return $table
+}
+$skillRows = Read-Table SkillParam
+$weapons = Read-Table EquipParamWeapon
+$references = @{}
+foreach ($row in $skillRows.Rows) {
+    $references[[int]$row['virtualWeaponId'].Value] += @($row.ID)
+}
+function Matches-Row($row,$template,$overrides) {
+    if (!$row) { return $true }
+    foreach ($cell in $template.Cells) {
+        $field = $cell.Def.InternalName
+        $want = if ($overrides.ContainsKey($field)) { $overrides[$field] } else { $cell.Value }
+        if (![Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($row[$field].Value,$cell.Value) -and
+            !$overrides.ContainsKey($field)) { return $false }
+        if ($overrides.ContainsKey($field) -and $row[$field].Value -ne $want) { return $false }
+    }
+    return $true
+}
+$defaults = $ids.Clone()
+$preferred = if ($Mapping -and (Test-Path -LiteralPath $Mapping)) {
+    Get-Content -LiteralPath $Mapping -Raw | ConvertFrom-Json
+}
+foreach ($i in 0..4) {
+    $donor = if ($i -lt 2) {674000} else {660300}
+    $fields = @{sortId=$sort[$i]; iconId=$weapons[$icons[$i]]['iconId'].Value
+        actionUnlockParamId=([int]($i -ge 2)-1); resourceItemA=0
+        isNoticeDialog=[int]($i -eq 4); isNoticeLog=[int]($i -eq 4)}
+    $candidate = if ($preferred) { [int]$preferred.display[$i] } else { $ids[$i] }
+    for ($n=0; ; $n++) {
+        if ($n -gt 500) { throw "No free display ID for $i" }
+        $ok = Matches-Row $weapons[$candidate] $weapons[$donor] $fields
+        foreach ($msg in $messages[$candidate]) {
+            if ($msg.text -cne (Get-SkillText $msg.lang $msg.table $i) -and
+                !($msg.lang -eq 'zhocn' -and $msg.table -ne 11 -and $previousDescriptions[$defaults[$i]] -ccontains $msg.text)) {
+                $ok = $false
+            }
+        }
+        $template = if ($i -lt 2) {670} else {605}
+        $skillFields = @{virtualWeaponId=$candidate; acquireWeaponId=-1}
+        if ($i -ge 2) { $skillFields += @{spEffect1=-1; spEffect2=-1; spEffect3=-1} }
+        $refs = $references[$candidate]
+        if ($refs.Count -gt 1 -or ($refs.Count -and !(Matches-Row $skillRows[$refs[0]] $skillRows[$template] $skillFields))) { $ok=$false }
+        if ($ok) { break }
+        $candidate = 680000 + 100 * ($i + 5*$n)
+    }
+    $ids[$i] = $candidate
+    $skill = if ($refs.Count) { $refs[0] } elseif ($preferred) { [int]$preferred.skills[$i] } else { $skills[$i] }
+    for ($n=0; $skillRows[$skill] -and !$refs.Count; $n++) {
+        if ($n -gt 6000) { throw "No free skill ID for $i" }
+        $skill = 1000 + $i + 5*$n
+    }
+    $skills[$i] = $skill
+}
 $dirty = $false
 foreach ($name in 'SkillParam','EquipParamWeapon') {
     $file = $b.Files | Where-Object Name -like "*\$name.param"
@@ -91,7 +224,7 @@ foreach ($name in 'SkillParam','EquipParamWeapon') {
             $row['acquireWeaponId'].Value = -1
         }
     } else {
-        if ($p[674000]['weaponCategory'].Value -ne 1 -or $p[9901] -or $p[9902]) { throw 'Weapon category or binding ID conflict' }
+        if ($p[674000]['weaponCategory'].Value -ne 1) { throw 'Weapon category conflict' }
         foreach ($i in 0..4) {
             $category = if ($i -lt 2) { 1 } else { 3 }
             $unlock = if ($i -lt 2) { -1 } else { 0 }
@@ -204,7 +337,7 @@ foreach ($i in 0..2) {
     Add-Instruction $unlock 2003 4 @($lotId)
     $grants += $unlock
 }
-foreach ($file in Get-ChildItem -LiteralPath "$Mods/event" -Filter '*.emevd.dcx' -ErrorAction SilentlyContinue) {
+foreach ($file in Get-ChildItem -LiteralPath $EventDir -Filter '*.emevd.dcx' -ErrorAction SilentlyContinue) {
     if ($file.Name -eq 'common.emevd.dcx') { continue }
     $events = [SoulsFormats.EMEVD]::Read($file.FullName).Events
     foreach ($grant in $grants) {
@@ -246,38 +379,6 @@ if ($changed) {
     $check = [SoulsFormats.EMEVD]::Read($files[$path])
     Assert-Bytes ($c.Write($raw)) ($check.Write($raw)) $path
 }
-$previousDescriptions = @{
-    660900 = @('受到重创时，消耗普通纸人抵消部分伤害。纸人不足时，减伤效果随之降低。', "受到重创时`n可消耗一定数量的纸人抵消部分伤害`n`n于鬼佛处祈祷`n体质特殊之人可视其聚拢周身残魄`n佛前施财，残魄便会附身`n`n天色渐晚`n鬼佛也会愈发贪婪", "受到重创时`n消耗一定数量的纸人`n抵消部分伤害的常时效果`n`n于鬼佛处祈祷`n体质特殊之人可视其聚拢周身残魄`n佛前施财，残魄便会附身`n`n天色渐晚`n鬼佛也会愈发贪婪")
-    661000 = @('忍杀敌人时，获得纸人。持有数已达上限时无法再获得。', "此为忍杀常时效果`n受戮者之残魄将化为纸人`n`n纸人是留恋现世的幻影`n故罪孽深重之人会附有更多纸人")
-    661100 = @('连续完美弹反可逐层减轻躯干负担。弹反失误或间隔过久，心流便会中断。', "成功弹开后的数秒内`n减轻躯干伤害的可累积之常时效果`n`n狼面对飞渡浮舟时领悟之心术`n即使与强者决斗`n一招一式皆有迹可循")
-}
-$passiveText = @{
-    zhocn = @(
-        @('纸人替伤', "受到重创时`n消耗一定数量的纸人`n抵消部分伤害的常时效果`n`n于鬼佛处祈祷`n体质特殊之人可见其聚拢残魄`n佛前施财，残魄便会附身`n`n天色渐晚`n鬼佛也会愈发贪婪"),
-        @('夺魄', "忍杀成功时`n获取纸人的常时效果`n`n纸人是留恋现世的幻影`n故罪孽深重之人会附有更多纸人`n`n杀戮无数的忍者`n身上将背负恶业活下去"),
-        @('心流', "成功弹开后的数秒内`n减轻躯干伤害的常时效果`n一旦失手，心流便会中断`n`n此为狼面对飞渡浮舟时领悟之心术`n纵使与强者决斗`n一招一式皆有迹可循")
-    )
-    zhotw = @(
-        @('紙人替傷','受到重創時，消耗普通紙人抵消部分傷害。紙人不足時，減傷效果隨之降低。'),
-        @('奪魄','忍殺敵人時，獲得紙人。持有數已達上限時無法再獲得。'),
-        @('心流','連續完美彈反可逐層減輕軀幹負擔。彈反失誤或間隔過久，心流便會中斷。')
-    )
-    engus = @(
-        @('Paper Ward','Spend ordinary Spirit Emblems to soften heavy blows. Fewer available emblems reduce the protection.'),
-        @('Soul Reap','Recover Spirit Emblems on a Deathblow, up to the carrying limit.'),
-        @('Flow','Consecutive perfect deflections reduce Posture damage. A missed deflection or a long pause breaks Flow.')
-    )
-    jpnjp = @(
-        @('形代の身代わり','大きなダメージを受ける時、通常の形代を消費し、ダメージを軽減する。'),
-        @('奪魄','忍殺により形代を所持上限まで回復できる。'),
-        @('心流','弾くたびに体幹への負担が減る。弾き損ねるか、間が空くと途切れる。')
-    )
-    thath = @(
-        @('ยันต์รับเคราะห์','ใช้ตราสัญลักษณ์วิญญาณเพื่อลดความเสียหายจากการโจมตีหนัก'),
-        @('ชิงวิญญาณ','ฟื้นตราสัญลักษณ์วิญญาณเมื่อสังหารด้วยการปลิดชีพ ไม่เกินจำนวนสูงสุด'),
-        @('จิตลื่นไหล','การปัดป้องต่อเนื่องจะลดความเสียหายต่อเกจท่าทาง')
-    )
-}
 foreach ($lang in 'zhocn','engus','jpnjp','thath','zhotw') {
     $path = "msg/$lang/item.msgbnd.dcx"
     if (!(Test-Path -LiteralPath "$Mods/$path") -and (!$Game -or !(Test-Path -LiteralPath "$Game/$path"))) { continue }
@@ -290,34 +391,12 @@ foreach ($lang in 'zhocn','engus','jpnjp','thath','zhotw') {
         $added = @()
         $replaced = @{}
         foreach ($i in 0..4) {
-            if ($i -ge 2) {
-                $title,$body = $passiveText[$lang][$i-2]
-            } else {
-                $side = @('左','右')[$i]
-                $title = "苇名流·${side}侧身"
-                $body = "向${side}侧身，锁定时面向敌人。`n`n选中此招式，按 F 设置组合键。`n无需装备，不消耗纸人。"
-                if ($lang -eq 'zhotw') {
-                    $title = "葦名流·${side}側身"
-                    $body = "向${side}側身，鎖定時面向敵人。`n`n選中此招式，按 F 設定組合鍵。`n無需裝備，不消耗紙人。"
-                } elseif ($lang -eq 'jpnjp') {
-                    $title = "葦名流・${side}身躱し"
-                    $body = "${side}に身を躱す。`nF キーで操作を設定する。`n装備不要。形代を消費しない。"
-                } elseif ($lang -eq 'thath') {
-                    $side = @('ซ้าย','ขวา')[$i]
-                    $title = "อาชินะ · หลบไปทาง$side"
-                    $body = "ก้าวหลบไปทาง$side`nกด F เพื่อตั้งค่าปุ่ม`nไม่ต้องสวมใส่และไม่ใช้ตราสัญลักษณ์วิญญาณ"
-                } elseif ($lang -eq 'engus') {
-                    $side = @('Left','Right')[$i]
-                    $title = "Ashina $side Sidestep"
-                    $body = "Step to the $($side.ToLower()) while facing a locked target.`n`nPress F here to bind a combination.`nRequires no slot or Spirit Emblems."
-                }
-            }
-            $text = if ($table -eq 11) { $title } else { $body }
+            $text = Get-SkillText $lang $table $i
             if ($t.Entries.ID -contains $ids[$i]) {
                 $id = $ids[$i]
                 if ($t[$id] -ceq $text) { continue }
-                if ($lang -ne 'zhocn' -or $table -eq 11 -or !$previousDescriptions.ContainsKey($id) -or
-                    $previousDescriptions[$id] -cnotcontains $t[$id]) { throw "Text ID conflict in $path ($table, $id)" }
+                if ($lang -ne 'zhocn' -or $table -eq 11 -or !$previousDescriptions.ContainsKey($defaults[$i]) -or
+                    $previousDescriptions[$defaults[$i]] -cnotcontains $t[$id]) { throw "Text ID conflict in $path ($table, $id)" }
                 $replaced[$id] = $t[$id]
                 $t[$id] = $text
                 continue
@@ -341,6 +420,19 @@ foreach ($lang in 'zhocn','engus','jpnjp','thath','zhotw') {
     }
     if ($dirty) { Add-Binder $path $b }
 }
+# Legacy native installs share the same pending PARAM and rollback as skill edits.
+if ($Stage -and (Test-Path -LiteralPath "$Stage/paper.ps1") -and (Test-Path -LiteralPath "$Game/battle_instinct.cfg")) {
+    $param = 'param/gameparam/gameparam.parambnd.dcx'
+    $inputBytes = if ($files.ContainsKey($param)) { ,$files[$param] } else { ,$originals[$param] }
+    if (!$inputBytes) { throw "Missing staged PARAM" }
+    $pending = "$Stage/paper.dcx"
+    [IO.File]::WriteAllBytes($pending,$inputBytes)
+    & "$Stage/paper.ps1" -Auto -Apply -Lang zh -ParamFile $pending -CfgFile "$Game/battle_instinct.cfg"
+    $outputBytes = [IO.File]::ReadAllBytes($pending)
+    if (![Linq.Enumerable]::SequenceEqual($inputBytes,$outputBytes)) { $files[$param]=$outputBytes }
+    [IO.File]::Delete($pending)
+    Get-ChildItem -LiteralPath $Stage -Filter 'paper.dcx.bak-*' -File | Remove-Item
+}
 foreach ($path in $files.Keys) {
     if ($Stage) {
         if ($originals.ContainsKey($path)) {
@@ -353,4 +445,7 @@ foreach ($path in $files.Keys) {
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName("$OutputDir/$path")) | Out-Null
     [IO.File]::WriteAllBytes("$OutputDir/$path", $files[$path])
     Write-Output "Verified $path"
+}
+if ($Mapping) {
+    @{display=$ids; skills=$skills} | ConvertTo-Json -Compress | Set-Content -LiteralPath $Mapping -Encoding utf8
 }

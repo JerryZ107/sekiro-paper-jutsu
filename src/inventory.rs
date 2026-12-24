@@ -19,7 +19,24 @@ pub const MAX_EMBLEM_ROWS: usize = 8;
 // Inventory entries use packed ItemId. Weapons have category zero, including
 // weapon 1000. Never strip the category when comparing or rechecking a row.
 const GOODS: u32 = 0x4000_0000;
-const STEP_SKILLS: [u32; 2] = [675000, 676000];
+pub(crate) fn display_ids() -> [u32; 5] {
+    static IDS: std::sync::OnceLock<[u32; 5]> = std::sync::OnceLock::new();
+    *IDS.get_or_init(|| {
+        let read = || {
+            let exe = std::env::current_exe().ok()?;
+            let path = exe.parent()?.join("BI-data/ids.txt");
+            std::fs::read_to_string(path)
+                .ok()?
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<Result<Vec<u32>, _>>()
+                .ok()?
+                .try_into()
+                .ok()
+        };
+        read().unwrap_or([675000, 676000, 660900, 661000, FLOW_SKILL])
+    })
+}
 const FLOW_SKILL: u32 = 661100;
 
 /// Only the optional native package requires learned skills. Cache the
@@ -27,14 +44,26 @@ const FLOW_SKILL: u32 = 661100;
 fn native_skills_enabled() -> bool {
     static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NATIVE.get_or_init(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join(crate::step_startup::NATIVE_CONFIG)))
-            .is_some_and(|path| path.is_file())
+        std::env::current_exe().ok().is_some_and(|exe| {
+            exe.parent().is_some_and(|dir| {
+                dir.join(crate::step_startup::NATIVE_CONFIG).is_file() || dir.join("BI-data/ids.txt").is_file()
+            })
+        })
     })
 }
 
+static BLOCK_NATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn block_native_skills() {
+    BLOCK_NATIVE.store(true, Ordering::Release);
+}
+pub(crate) fn native_blocked() -> bool {
+    BLOCK_NATIVE.load(Ordering::Acquire)
+}
+
 pub fn flow_available() -> bool {
+    if native_blocked() {
+        return false;
+    }
     !native_skills_enabled()
         || game::inventory_base().is_some_and(|base| {
             scan(base).is_some_and(|snapshot| snapshot.flow && game::inventory_base() == Some(base))
@@ -42,6 +71,9 @@ pub fn flow_available() -> bool {
 }
 
 pub fn sidestep_available(uid: u32) -> bool {
+    if native_blocked() {
+        return false;
+    }
     if !native_skills_enabled() {
         return true;
     }
@@ -110,6 +142,7 @@ fn scan_at(base: usize, bytes: &[u8]) -> InventorySnapshot {
         ..InventorySnapshot::default()
     };
 
+    let ids = display_ids();
     for off in (0..bytes.len()).step_by(ENTRY_SIZE) {
         let item_id = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().expect("inventory item id"));
         let quantity = u16::from_le_bytes(bytes[off + 8..off + 10].try_into().expect("inventory quantity"));
@@ -119,9 +152,9 @@ fn scan_at(base: usize, bytes: &[u8]) -> InventorySnapshot {
         }
 
         match item_id {
-            FLOW_SKILL => snapshot.flow = true,
-            id if id == STEP_SKILLS[0] => snapshot.steps[0] = true,
-            id if id == STEP_SKILLS[1] => snapshot.steps[1] = true,
+            id if id == ids[4] => snapshot.flow = true,
+            id if id == ids[0] => snapshot.steps[0] = true,
+            id if id == ids[1] => snapshot.steps[1] = true,
             TEMP_EMBLEM_GOODS_ID => {
                 snapshot.temp = snapshot.temp.saturating_add(quantity);
                 let index = snapshot.temp_count as usize;

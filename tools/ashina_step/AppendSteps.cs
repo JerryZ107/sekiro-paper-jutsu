@@ -192,7 +192,8 @@ static class AppendSteps
             Require(!Directory.Exists(file), "Expected a file, found a directory");
             byte[] old = File.Exists(file) ? File.ReadAllBytes(file) : null;
             byte[] fallback = Resource(rel);
-            byte[] result = old == null ? fallback : rel == Script ? AppendScript(old) : AppendBinder(rel, old, fallback);
+            byte[] result = old == null || old.AsSpan().SequenceEqual(fallback)
+                ? fallback : rel == Script ? AppendScript(old) : AppendBinder(rel, old, fallback);
             if (old != null && old.AsSpan().SequenceEqual(result)) {
                 Console.WriteLine("already present");
                 continue;
@@ -275,12 +276,14 @@ static class AppendSteps
     {
         bool interactive = args.Length == 0;
         try {
-            bool prepare = args.Length == 3 && args[0] == "--prepare";
+            bool prepare = args.Length is 3 or 4 && args[0] == "--prepare";
             Require(interactive || prepare || (args.Length is 2 or 3 && args[0] is "--apply" or "--check"),
                 "AshinaStep --check|--apply <Sekiro folder> [active mods folder]");
             string game = Path.GetFullPath(interactive ? AppContext.BaseDirectory : args[1]);
             Require(File.Exists(Path.Combine(game, "sekiro.exe")), "Place AshinaStep.exe beside sekiro.exe");
-            string mods = args.Length == 3 && !prepare ? Path.GetFullPath(args[2]) : ModPath(game);
+            // The installer has staged, but not published, the new INI.
+            string mods = prepare && args.Length == 4 ? Path.GetFullPath(args[3])
+                : args.Length == 3 && !prepare ? Path.GetFullPath(args[2]) : ModPath(game);
             Require(!Path.TrimEndingDirectorySeparator(game).Equals(Path.TrimEndingDirectorySeparator(mods),
                 StringComparison.OrdinalIgnoreCase), "Use a mod directory separate from the game");
             Install(game, mods, interactive || args[0] == "--apply", prepare ? Path.GetFullPath(args[2]) : null);

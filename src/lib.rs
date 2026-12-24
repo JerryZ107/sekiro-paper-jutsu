@@ -11,7 +11,7 @@ mod features;
 mod frame;
 mod game;
 mod game_menu;
-mod realign_menu;
+mod ground_merge;
 mod hook_util;
 mod input;
 mod inventory;
@@ -19,11 +19,13 @@ mod load_console;
 mod logger;
 mod memory;
 mod menu_probe;
+mod mod_path;
 mod notice;
-mod step_effect;
+mod realign_menu;
 mod skill_gfx;
 mod skill_layout;
 mod skill_page;
+mod step_effect;
 mod step_startup;
 mod ui;
 mod window_focus_script;
@@ -98,9 +100,20 @@ extern "system" fn DllMain(hmodule: HMODULE, call_reason: u32, _reserved: *mut c
             let started = Instant::now();
             let modengine_loaded = chainload(&dir_path);
             log::warn!("init: chainload done in {:?}", started.elapsed());
-            if modengine_loaded {
-                skill_page::startup(&dir_path);
+            if mod_path::managed(&dir_path) {
+                match step_startup::managed(&dir_path) {
+                    Ok(true) if modengine_loaded => skill_page::activate_managed(),
+                    result => {
+                        inventory::block_native_skills();
+                        if let Err(e) = result {
+                            log::error!("installer: {e:#}");
+                            notice::merge_failed(&format!("{e:#}"));
+                        }
+                    }
+                }
+            } else if modengine_loaded {
                 step_startup::after_chainload(&dir_path);
+                skill_page::startup(&dir_path);
             }
             modify(&dir_path);
         });
@@ -168,7 +181,7 @@ fn chainload(path: &Path) -> bool {
         let mut names = Vec::new();
         for entry in fs::read_dir(path)?.filter_map(Result::ok) {
             let name = entry.file_name();
-            let name_lossy = name.to_string_lossy();
+            let name_lossy = name.to_string_lossy().to_ascii_lowercase();
             if !name_lossy.starts_with("dinput8_") {
                 continue;
             }
@@ -177,7 +190,10 @@ fn chainload(path: &Path) -> bool {
             }
             names.push(name);
         }
-        names.sort();
+        names.sort_by_key(|name| {
+            let key = name.to_string_lossy().to_ascii_lowercase();
+            (key != "dinput8_modengine.dll", key)
+        });
         if names.is_empty() {
             load_console::print_line("  （未发现 dinput8_*.dll，跳过链式加载）");
         }

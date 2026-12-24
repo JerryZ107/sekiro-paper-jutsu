@@ -137,6 +137,7 @@ fn patch(file: &[u8], enable: bool, version: u8) -> Result<Vec<u8>> {
     let padding = file.len() - end;
     let list = tags(file.get(start..end).context("invalid RECT")?)?;
     let mut sprites = HashMap::new();
+    let mut used = vec![false; 65536];
     let mut max = 0;
     for &t in &list {
         match t.kind {
@@ -144,6 +145,7 @@ fn patch(file: &[u8], enable: bool, version: u8) -> Result<Vec<u8>> {
             | 87 | 90 | 91 | 1001 | 1009 => {
                 ensure!(t.body.len() >= 2, "short definition");
                 let key = word(t.body);
+                used[key as usize] = true;
                 max = max.max(key);
                 if t.kind == SPRITE {
                     ensure!(sprites.insert(key, t).is_none(), "duplicate sprite");
@@ -232,12 +234,19 @@ fn patch(file: &[u8], enable: bool, version: u8) -> Result<Vec<u8>> {
         return Ok(file.to_vec());
     }
     ensure!(
-        max < 65532 && offset(file, tab.raw) < at && offset(file, detail.raw) < at,
+        offset(file, tab.raw) < at && offset(file, detail.raw) < at,
         "unexpected sprite order or ID limit"
     );
     let links = if version >= 7 { Some(shared()?) } else { None };
     let at = links.map_or(at, |l| l.0);
-    let (new_tab, blank, new_detail) = (max + 1, max + 2, max + 3);
+    // Preserve historical IDs for round-trip checks. New pages can wrap
+    // into holes when another mod defines high-numbered characters.
+    let mut free = (max.saturating_add(1)..=u16::MAX)
+        .chain(1..=max)
+        .filter(|&key| !used[key as usize]);
+    let mut allocate = || free.next().context("no available GFX character IDs");
+    let (new_tab, blank, new_detail) = (allocate()?, allocate()?, allocate()?);
+    let common_detail = if version >= 7 { allocate()? } else { 0 };
     let first = named(&buttons, "Item_0_0")?;
     let second = named(&buttons, "Item_0_1")?;
     let arrow = named(&buttons, "RightArrow")?;
@@ -311,7 +320,7 @@ fn patch(file: &[u8], enable: bool, version: u8) -> Result<Vec<u8>> {
             file,
             &mut extra,
             &mut paper,
-            new_detail + u16::from(version >= 7),
+            &mut allocate,
             version,
         )?;
     } else if version >= 2 {
@@ -383,7 +392,7 @@ fn patch(file: &[u8], enable: bool, version: u8) -> Result<Vec<u8>> {
                 && offset(file, common.raw) < at,
             "unrecognized inventory paper"
         );
-        let mut body = (new_detail + 1).to_le_bytes().to_vec();
+        let mut body = common_detail.to_le_bytes().to_vec();
         body.extend([1, 0]);
         for t in parts {
             if t.raw == tabs.raw {
@@ -399,7 +408,7 @@ fn patch(file: &[u8], enable: bool, version: u8) -> Result<Vec<u8>> {
             }
         }
         emit(&mut extra, SPRITE, &body);
-        for (t, target) in [(art, new_detail), (tool, new_detail + 1), (inv, new_detail + 1)] {
+        for (t, target) in [(art, new_detail), (tool, common_detail), (inv, common_detail)] {
             let p = offset(file, t.body) + 3;
             out[p..p + 2].copy_from_slice(&target.to_le_bytes());
         }
@@ -595,7 +604,7 @@ fn guide(
     file: &[u8],
     extra: &mut Vec<u8>,
     paper: &mut Vec<u8>,
-    base: u16,
+    allocate: &mut dyn FnMut() -> Result<u16>,
     version: u8,
 ) -> Result<()> {
     use crate::skill_layout::{Backdrop, PANELS, Panel, guide_fields};
@@ -609,11 +618,6 @@ fn guide(
             f.cell.y -= 110;
         }
     }
-    let mut next = base;
-    let mut allocate = || -> Result<u16> {
-        next = next.checked_add(1).context("no more GFX IDs")?;
-        Ok(next)
-    };
     let mut asset = |name: &str, tail: &[u8]| -> Result<u16> {
         let bitmap = list
             .iter()
@@ -802,4 +806,25 @@ fn scaled(out: &mut Vec<u8>, depth: u16, id: u16, x: i32, y: i32, sx: (i32, i32)
     m.push(16, y * 20);
     p.extend(m.0);
     emit(out, PLACE, &p);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "set BI_MENU_INPUTS to a local main menu"]
+    fn occupied_last_character() -> Result<()> {
+        let mut file = std::fs::read(std::env::var_os("BI_MENU_INPUTS").context("missing fixture")?)?;
+        let start = 12 + (5 + 4 * (file[8] >> 3) as usize).div_ceil(8);
+        let mut extra = Vec::new();
+        emit(&mut extra, SPRITE, &[255, 255, 1, 0, 64, 0, 0, 0]);
+        let end = u32::from_le_bytes(file[4..8].try_into()?) + extra.len() as u32;
+        file.splice(start..start, extra);
+        file[4..8].copy_from_slice(&end.to_le_bytes());
+        let patched = transform(&file, true)?;
+        assert!(transform(&patched, true)? == patched);
+        assert!(transform(&patched, false)? == file);
+        Ok(())
+    }
 }

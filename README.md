@@ -1,10 +1,10 @@
-# 纸人术
+# 魄术
 
-<h4>所谓纸人术，乃是生死间淬炼之本能，于战斗中不断磨砺的獠牙。<br>An instinct tempered between life and death. A fang honed in battle.</h4>
+<h4>所谓魄术，乃是生死间淬炼之本能，于战斗中不断磨砺的獠牙。<br>An instinct tempered between life and death. A fang honed in battle.</h4>
 
 **简体中文** | [English](README.en.md)
 
-![纸人术演示](demo.gif)
+![魄术演示](demo.gif)
 
 基于 [dec32/sekiro-battle-instinct](https://github.com/dec32/sekiro-battle-instinct) 的个人衍生版，主打纸人替伤与更自由的键位配置；内置 UI 架构借鉴自 [kargoshakar/SekiroImGuiCustom](https://github.com/kargoshakar/SekiroImGuiCustom)。
 
@@ -18,7 +18,7 @@
 
 流派招式现可自由设置键位。在「技能 → 流派招式」中选中对应技能，按 `F` 即可进入设置页面。
 
-**苇名流·左侧身** 和 **苇名流·右侧身** 在新旧存档中均可用，不占流派槽。按 `Esc` 打开暂停菜单后，按 `F6` 设置左侧身，按 `F7` 设置右侧身。两侧分别设置双键或三键组合并保存，例如左方向＋防御、右方向＋防御。首次使用需自行绑定。锁定时朝向目标，未锁定时按当前朝向侧身。要保留普通垫步，请避开「左或右方向＋垫步」组合。
+**苇名流·左侧身** 和 **苇名流·右侧身** 取得对应秘籍后解锁，新旧存档均支持，不占流派槽。按 `Esc` 打开暂停菜单后，按 `F6` 设置左侧身，按 `F7` 设置右侧身。两侧分别设置双键或三键组合并保存，例如左方向＋防御、右方向＋防御。首次使用需自行绑定。锁定时朝向目标，未锁定时按当前朝向侧身。要保留普通垫步，请避开「左或右方向＋垫步」组合。
 
 键位保存在游戏根目录的 `battle_instinct_keybinds.json`。发布包不含个人键位。**如果自己改过键位，解压更新时不要覆盖这个文件**。键位编辑器里可以新建/重命名/删除/应用多个键位存档，每个存档是游戏根目录下的一份 `battle_instinct_keybinds*.json`，由 `battle_instinct_keybinds.current` 指针决定当前用哪份；若 JSON 不存在，MOD 会新建一个空 JSON。`battle_instinct.cfg` 只保留名称与参数，不读取搓招键位。
 
@@ -106,22 +106,31 @@
 
 ## 二、如何下载并使用
 
-### 下载
+### 安装器
 
-| 版本 | 下载链接 |
-| --- | --- |
-| 简体中文版 | [battle-instinct_zh.zip](https://github.com/JerryZ107/sekiro-paper-jutsu/releases/download/nightly/battle-instinct_zh.zip) |
-| English version | [battle-instinct_en.zip](https://github.com/JerryZ107/sekiro-paper-jutsu/releases/download/nightly/battle-instinct_en.zip) |
+1. 退出游戏，运行游戏目录外的 `SpiritJutsu-Setup.exe`。从列表选择目标 `sekiro.exe`，也可点击「浏览」手动指定。多份游戏分别安装。
+2. 选择「简体中文」或「English」，点击「安装 / 更新」。再次安装可切换界面语言。已有配置保留自定义参数，物品和技能文本跟随游戏语言。安装器不更改存档和个人键位。
+3. 正常启动游戏。请保留与 `sekiro.exe` 同目录的安装日志 `BI-install.json`、`BI-Setup.exe`、`BI-data` 和 `BI-backups`。启动时检查 `modengine.ini` 和文件内容，按当前目录逐文件补齐。若游戏已经读取旧资源，需再次启动以加载更新。
 
-英文发行包内含英文版游戏内键位配置 UI。可在 `battle_instinct.cfg` 顶部设置 `# ui language: zh` 或 `# ui language: en` 切换界面语言。
+安装器优先合并现有动作、脚本、参数、事件、文本和菜单文件。技能、常时效果和菜单组件遇到 ID 占用时会另选空位。无法安全处理的冲突会停止写入，详见游戏目录的 `BI-setup.log`。
 
-更多版本与更新请见 [GitHub Releases](https://github.com/JerryZ107/sekiro-paper-jutsu/releases)。
+### 与其他 Mod 共用加载器
 
-### 安装
+- 魄术使用游戏目录的 `dinput8.dll`。原文件若为 ModEngine，安装器会保留为 `dinput8_modengine.dll`。其他原生 64 位代理会保留为 `dinput8_other.dll`，重名时依次加后缀 `_2`、`_3`。已有相同文件在链载列表中时直接复用。部分代理依赖原文件名，需要在游戏中确认兼容性。
+- 已有 `modengine.ini` 仅调整 `[files]` 下的必要设置。安装器设置 `useModOverrideDirectory=1`、`loadUXMFiles=0`，保留自定义目录，仅在目录缺失或为空时补入 `\mods`。原有链载路径、其他配置和注释保留。使用 UXM 解包加载的玩家请注意，此操作会切换到 ModEngine 覆盖目录。
+- 卸载会恢复原代理。若安装后又编辑了 INI，卸载只撤销仍能识别的安装器改动。如果其他 Mod 直接替换了魄术的 `dinput8.dll`，请退出游戏后重新运行「安装 / 更新」，让魄术重新接管加载。
 
-1. 完全退出游戏，将完整版压缩包内的文件一起复制到 `sekiro.exe` 旁。保留个人配置。如有其他加载器，先核对同名 DLL 的用途。
-2. 正常启动游戏即可，保留 `AshinaStep.exe`，无需手动运行。搓招模组优先加载 ModEngine，随后在后台检查动作文件，先备份再追加侧身。文件没变时跳过。遇到不支持的格式或编号冲突会停止追加，详见[安装及回退说明](tools/ashina_step/install-zh.txt)。
-3. 完整包附带基于复兴的纸人参数包 mods/param/gameparam/gameparam.parambnd.dcx。已有同名文件时请跳过该文件，避免覆盖其他模组的参数。纸人术按配置修改现有参数中的纸人字段。若要保留原规则，请在首次启动前将 `battle_instinct.cfg` 中的「纸人上限功能」设为「关」。
+### 卸载
+
+退出游戏，打开游戏目录外的原安装器，选择对应的 `sekiro.exe` 并点击「卸载」。每次安装、更新和启动修复都会把实际改动的相对路径、写入前后的文件哈希和备份位置记入 `BI-install.json`。卸载会检查所有用过的 Mod 目录，恢复原文件，删除本次安装新增的文件、校验通过的安装备份和安装器新建的空目录。个人键位和自定义配置会保留。共享资源被其他 Mod 修改且无法安全撤销时，卸载会停止并提示文件名。
+
+缺少 `BI-install.json` 时会提示「mod安装日志不存在，卸载失败」。旧版用户如果仍有 `BI-data/install.json`，先点一次「安装 / 更新」迁移记录。旧版未记录归属的目录和备份会保留。`BI-setup.log` 仅供排查错误，不能代替安装日志。
+
+### 本地构建
+
+运行 `just installer` 生成 `dist/SpiritJutsu-Setup.exe`，或用 `pwsh -File tools/installer/build.ps1 -Game "游戏目录"` 指定原版解包资源。构建使用 PowerShell 7、Rust、.NET 10、.NET Framework 编译器及本地 Smithbox 和 SoulsFormats 依赖。运行 `just installer-test` 可在临时目录验证冲突处理与卸载。
+
+旧版压缩包见 [GitHub Releases](https://github.com/JerryZ107/sekiro-paper-jutsu/releases)。
 
 ## 三、感谢
 

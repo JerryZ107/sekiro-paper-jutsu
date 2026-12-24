@@ -30,9 +30,31 @@ const NATIVE_FILES: [&str; 7] = [
     "msg/thath/item.msgbnd.dcx",
 ];
 pub(crate) const NATIVE_CONFIG: &str = "BI-native/pwsh.txt";
+const PAPER: &str = include_str!("../tools/patch_paper_params.ps1");
 const MERGER: &str = include_str!("../tools/ashina_step/build_native_skills.ps1");
 const STAMP: &str = "battle_instinct_step.stamp";
-const GROUND_STEP: &str = include_str!("ground_step.hks");
+use crate::ground_merge::{GROUND_STEP, merge_ground_step};
+
+pub(super) fn managed(game: &Path) -> Result<bool> {
+    let status = Command::new(game.join("BI-Setup.exe"))
+        .current_dir(game)
+        .creation_flags(0x0800_0000)
+        .arg("startup")
+        .arg(game)
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(12) => {
+            crate::step_effect::verify_after_late_write();
+            Ok(true)
+        }
+        Some(10 | 11) => {
+            crate::notice::restart_required(status.code() == Some(11));
+            Ok(false)
+        }
+        _ => bail!("自动合并失败，请检查 BI-setup.log"),
+    }
+}
 
 fn camera_steps(game: &Path) -> Result<bool> {
     let cfg = game.join("battle_instinct.cfg");
@@ -41,42 +63,12 @@ fn camera_steps(game: &Path) -> Result<bool> {
     }
     // With no direction hint the merged HKS executes the original unlocked step.
     // Prepare it even when starting with movement off so toggles need no file writes.
-    if !game.join("disable_guard_menu.enable").try_exists()? && !game.join("disable_realign_menu.enable").try_exists()? {
+    if !game.join("disable_guard_menu.enable").try_exists()?
+        && !game.join("disable_realign_menu.enable").try_exists()?
+    {
         return Ok(true);
     }
     Ok(crate::core::realign_cfg_from_text(&fs::read_to_string(cfg)?).moving)
-}
-
-// Only exchange the unlocked body. Keep custom events after the selectors,
-// true lock-on, no-direction steps and the independent Ashina branch intact.
-fn merge_ground_step(source: &str, enabled: bool) -> Result<Option<String>> {
-    const MARK: &str = "-- BI camera-relative ground step";
-    const HEADER: &str = "function _fireGroundStep(current_hkb_state)";
-    let marked = source.contains(MARK);
-    if !marked && !enabled {
-        return Ok(None);
-    }
-    ensure!(source.matches(HEADER).count() == 1 && source.matches(MARK).count() <= 1,
-        "垫步脚本入口缺失或重复，已停止合并");
-    let start = source.find(HEADER).unwrap();
-    let body = source[start..].split("\nend").next().unwrap();
-    let nl = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let original = format!("        stickAngle = 0{nl}        stickLevel = hkbGetVariable(\"MoveSpeedLevel\")");
-    let patched = GROUND_STEP.trim_end().replace("\r\n", "\n").replace('\n', nl);
-    // Migrate only the exact previous fragment, never another mod's variant.
-    let legacy = include_str!("ground_step_v5.hks").trim_end().replace("\r\n", "\n").replace('\n', nl);
-    let upgrade = marked && body.contains(&legacy);
-    let expected = if upgrade { &legacy } else if marked { &patched } else { &original };
-    let pattern = format!("{nl}    else{nl}{expected}{nl}    end{nl}    _set4DirStepDir(stickAngle, stickLevel){nl}    _set4DirStepTilt(stickAngle)");
-    ensure!((body.contains("if env(1118) == TRUE then") || body.contains("if env(IsLockedOn) == TRUE then"))
-        && body.matches(&pattern).count() == 1, "未锁定垫步分支与现有 Mod 冲突，已停止合并");
-    if enabled == marked && !upgrade {
-        return Ok(None);
-    }
-    let pos = start + body.find(&pattern).unwrap() + nl.len() * 2 + "    else".len();
-    let mut result = source.to_owned();
-    result.replace_range(pos..pos + expected.len(), if enabled { &patched } else { &original });
-    Ok(Some(result))
 }
 
 fn stage_ground_step(stage: &Path, mods: &Path, enabled: bool) -> Result<()> {
@@ -122,6 +114,8 @@ fn fingerprint(game: &Path, mods: &Path) -> Result<String> {
     }
     if game.join(NATIVE_CONFIG).try_exists()? {
         MERGER.hash(&mut h);
+        PAPER.hash(&mut h);
+        fs::read(game.join("battle_instinct.cfg")).ok().hash(&mut h);
         for name in NATIVE_FILES {
             let file = mods.join(name);
             name.hash(&mut h);
@@ -140,7 +134,8 @@ fn fingerprint(game: &Path, mods: &Path) -> Result<String> {
 fn cached(game: &Path) -> Result<bool> {
     let stamp = fs::read_to_string(game.join(STAMP))?;
     let (_, path) = stamp.split_once('\n').context("missing mod directory")?;
-    Ok(fingerprint(game, &target(game, path)?)? == stamp)
+    let mods = target(game, path)?;
+    Ok(mods == crate::mod_path::directory(game, "")? && fingerprint(game, &mods)? == stamp)
 }
 
 fn prepare(game: &Path, stage: &Path) -> Result<()> {
@@ -161,7 +156,7 @@ fn prepare(game: &Path, stage: &Path) -> Result<()> {
             ensure!(status.success(), "step preparation failed: {status}");
             return Ok(());
         }
-        if start.elapsed() > Duration::from_secs(8) {
+        if start.elapsed() > Duration::from_secs(30) {
             let _ = child.kill();
             let _ = child.wait();
             bail!("step preparation timed out");
@@ -185,6 +180,8 @@ fn prepare_skills(game: &Path, mods: &Path, stage: &Path) -> Result<()> {
     let shell = fs::read_to_string(game.join(NATIVE_CONFIG))?;
     let script = stage.join("skills.ps1");
     fs::write(&script, MERGER)?;
+    let paper = stage.join("paper.ps1");
+    fs::write(&paper, PAPER)?;
     let report = fs::OpenOptions::new()
         .append(true)
         .open(game.join("battle_instinct_step.log"))?;
@@ -211,14 +208,15 @@ fn prepare_skills(game: &Path, mods: &Path, stage: &Path) -> Result<()> {
         .status()?;
     ensure!(status.success(), "native skills conflict; see battle_instinct_step.log");
     fs::remove_file(script)?;
+    fs::remove_file(paper)?;
     Ok(())
 }
 
-fn publish(stage: &Path, mods: &Path) -> Result<usize> {
+pub(crate) fn publish(stage: &Path, mods: &Path, names: impl IntoIterator<Item = &'static str>) -> Result<usize> {
     let pending = stage.join("pending");
     let new = fs::read_to_string(stage.join("new-files.txt"))?;
     let mut edits = Vec::new();
-    for name in FILES.into_iter().chain(NATIVE_FILES) {
+    for name in names {
         let dest = mods.join(name);
         let native = NATIVE_FILES.contains(&name);
         let src = if native {
@@ -257,7 +255,7 @@ fn publish(stage: &Path, mods: &Path) -> Result<usize> {
                     fs::copy(original, path).map(|_| ())
                 };
                 if let Err(e) = restored {
-                    log::error!("sidestep: rollback failed for {}: {e}", path.display());
+                    log::error!("resource rollback failed for {}: {e}", path.display());
                 }
             }
             return Err(error).with_context(|| format!("publishing {}", dest.display()));
@@ -266,9 +264,14 @@ fn publish(stage: &Path, mods: &Path) -> Result<usize> {
     Ok(edits.len())
 }
 
+#[cfg(test)]
 fn install(game: &Path) -> Result<usize> {
+    Ok(install_resources(game)?.0)
+}
+
+fn install_resources(game: &Path) -> Result<(usize, bool)> {
     if cached(game).unwrap_or(false) {
-        return Ok(0);
+        return Ok((0, false));
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let backups = game.join("BI-step-backup");
@@ -280,13 +283,25 @@ fn install(game: &Path) -> Result<usize> {
         return Err(e);
     }
     let mods = target(game, &fs::read_to_string(stage.join("target.txt"))?)?;
+    let cfg = game.join("battle_instinct.cfg");
+    let before = fs::read(&cfg).ok();
     let enabled = camera_steps(game)?;
     stage_ground_step(&stage, &mods, enabled)?;
     if game.join(NATIVE_CONFIG).try_exists()? {
         prepare_skills(game, &mods, &stage)?;
     }
-    ensure!(camera_steps(game)? == enabled, "移动回正设置在合并期间已改变");
-    let count = publish(&stage, &mods)?;
+    ensure!(
+        before == fs::read(&cfg).ok() && camera_steps(game)? == enabled,
+        "移动回正设置在合并期间已改变"
+    );
+    for name in FILES.into_iter().chain(NATIVE_FILES) {
+        ensure!(
+            crate::mod_path::directory(game, name)? == mods.join(name),
+            "Mod 目录发生变化"
+        );
+    }
+    let native_changed = stage.join("native").is_dir();
+    let count = publish(&stage, &mods, FILES.into_iter().chain(NATIVE_FILES))?;
     if count == 0 {
         for name in ["target.txt", "new-files.txt"] {
             let _ = fs::remove_file(stage.join(name));
@@ -296,10 +311,18 @@ fn install(game: &Path) -> Result<usize> {
         log::warn!("sidestep: installed {count} files, backup {}", stage.display());
     }
     fs::write(game.join(STAMP), fingerprint(game, &mods)?)?;
-    Ok(count)
+    Ok((count, native_changed))
 }
 
 pub(super) fn after_chainload(game: &Path) {
+    if !game.join("AshinaStep.exe").is_file() {
+        return;
+    }
+    // Native IDs must settle before the first inventory or menu lookup.
+    if game.join(NATIVE_CONFIG).is_file() {
+        run(game);
+        return;
+    }
     let game = game.to_owned();
     if let Err(e) = thread::Builder::new()
         .name("sidestep-startup".into())
@@ -310,18 +333,22 @@ pub(super) fn after_chainload(game: &Path) {
 }
 
 fn run(game: &Path) {
-    if !game.join("AshinaStep.exe").is_file() {
-        return;
-    }
     let start = Instant::now();
-    match install(game) {
-        Ok(n) => {
+    match install_resources(game) {
+        Ok((_, true)) => {
+            crate::inventory::block_native_skills();
+            crate::notice::restart_required(false);
+        }
+        Ok((n, false)) => {
             log::warn!("sidestep: ready, {n} changes in {:?}", start.elapsed());
             if n > 0 {
                 crate::step_effect::verify_after_late_write();
             }
         }
         Err(e) => {
+            if game.join(NATIVE_CONFIG).is_file() {
+                crate::inventory::block_native_skills();
+            }
             log::error!("sidestep: {e:#}");
             crate::load_console::print_line("侧身未自动追加，请检查 battle_instinct_step.log");
             crate::notice::sidestep_append_failed(&format!("{e:#}"));
@@ -335,7 +362,10 @@ mod tests {
 
     #[test]
     fn movement_menu_prepares_steps_even_when_starting_off() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("bi-cam-{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "bi-cam-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
         fs::create_dir(&dir)?;
         let cfg = dir.join("battle_instinct.cfg");
         assert!(!camera_steps(&dir)?);
@@ -356,7 +386,9 @@ mod tests {
     fn camera_step_preserves_other_mods_and_round_trips() -> Result<()> {
         let base = include_str!("../third_party/ashina_step/action/script/c0000_transition.hks");
         for nl in ["\n", "\r\n"] {
-            let custom = base.replace("\r\n", "\n").replace('\n', nl)
+            let custom = base
+                .replace("\r\n", "\n")
+                .replace('\n', nl)
                 .replace("FireEvent(\"W_GroundStep\")", "CustomStepEvent()");
             let merged = merge_ground_step(&custom, true)?.unwrap();
             assert!(merged.contains("CustomStepEvent()"));
@@ -364,8 +396,13 @@ mod tests {
             assert_eq!(merge_ground_step(&merged, false)?.unwrap(), custom);
             assert!(merge_ground_step(&custom.replace("stickAngle = 0", "stickAngle = 40"), true).is_err());
             assert!(merge_ground_step(&merged.replace("stickAngle = -90", "stickAngle = -60"), false).is_err());
-            let legacy = merged.replace(&GROUND_STEP.trim_end().replace("\r\n", "\n").replace('\n', nl),
-                &include_str!("ground_step_v5.hks").trim_end().replace("\r\n", "\n").replace('\n', nl));
+            let legacy = merged.replace(
+                &GROUND_STEP.trim_end().replace("\r\n", "\n").replace('\n', nl),
+                &include_str!("ground_step_v5.hks")
+                    .trim_end()
+                    .replace("\r\n", "\n")
+                    .replace('\n', nl),
+            );
             assert_eq!(merge_ground_step(&legacy, true)?.unwrap(), merged);
             assert_eq!(merge_ground_step(&legacy, false)?.unwrap(), custom);
         }
