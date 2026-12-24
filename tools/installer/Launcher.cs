@@ -190,7 +190,12 @@ class Launcher {
             status.Text="处理中… Working…";
             try {
                 await System.Threading.Tasks.Task.Run(()=>Run(remove?"uninstall":"install",folder,code));
-                MessageBox.Show((remove?"卸载完成 / Uninstalled":"安装完成 / Installed")+"\n"+folder);
+                string message=(remove?"卸载完成 / Uninstalled":"安装完成 / Installed")+"\n"+folder;
+                if (!remove) {
+                    message+="\n\n为获得最佳屏幕体验，本 Mod 会在加载时切换一次窗口，随后切回游戏界面。并非 Bug 或黑屏，请勿担忧。"
+                        +"\n\nFor the best display experience, the mod briefly switches away from the game once during loading, then switches back. This is normal and does not indicate a bug or a black screen issue.";
+                }
+                MessageBox.Show(message);
             } catch(Exception ex) { MessageBox.Show(ex.Message,"操作停止 / Stopped"); }
             finally {progress.Visible=false; form.Enabled=true; status.Text="请先退出游戏 / Close Sekiro";}
         };
