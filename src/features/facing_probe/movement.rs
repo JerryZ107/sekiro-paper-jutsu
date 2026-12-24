@@ -51,7 +51,7 @@ pub fn install() -> Result<()> {
             "虚拟锁定指令不匹配 {address:#x}"
         );
     }
-    let trampoline = hook_util::create_hook_with_retry(FREE as _, detour as *mut _, "movement virtual lock v7", false)?;
+    let trampoline = hook_util::create_hook_with_retry(FREE as _, detour as *mut _, "movement virtual lock v6", false)?;
     ensure!(
         ORIGINAL
             .set(unsafe { std::mem::transmute::<*mut std::ffi::c_void, Free>(trampoline) })
@@ -75,7 +75,7 @@ pub fn input(allowed: bool, held: u16, dodge: bool) -> bool {
     let n = INPUTS.fetch_add(1, Ordering::Relaxed);
     if dodge || n < 6 || n % 30 == 0 {
         log::info!(
-            "MOVE_V7 input={n} allowed={allowed} held={held:#x} step={dodge} locked={locked} virtual_calls={}",
+            "MOVE_V6 input={n} allowed={allowed} held={held:#x} step={dodge} locked={locked} virtual_calls={}",
             SAMPLES.load(Ordering::Relaxed)
         );
     }
@@ -169,7 +169,7 @@ unsafe extern "system" fn detour(man: *mut u8, dt: f32, ctrl: *mut u8, pad: *mut
             }
             let error = wrap_pi(read(0x44) - yaw - std::f32::consts::PI);
             log::info!(
-                "MOVE_V7 virtual={n} aim_error={:.2} turn={:.1} move_angle={:.1} move=({:.2},{:.2})",
+                "MOVE_V6 virtual={n} aim_error={:.2} turn={:.1} move_angle={:.1} move=({:.2},{:.2})",
                 error.to_degrees(),
                 read(0x24).to_degrees(),
                 read(0x43c).to_degrees(),
