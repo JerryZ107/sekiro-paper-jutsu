@@ -36,7 +36,7 @@ use crate::{
 const PRETURN_W_FRAMES: u16 = 3;
 /// Ticks the direct yaw write stays armed while the player gives no direction
 /// input. Re-armed every tick, so two ticks keep it on continuously.
-const IDLE_HOLD_TICKS: u8 = 2;
+const REALIGN_HOLD_TICKS: u8 = 2;
 /// After any direction input, realign stays cancelled for this many frames
 /// (~0.75 s at 60 fps) so stopping does not snap the character around. Pressing
 /// guard with the guard switch on overrides the cooldown. Overridable through
@@ -68,8 +68,7 @@ pub struct Mod {
     combat_art: CombatArtState,
     sidestep_suppressed: u64,
     disable_block: bool,
-    /// Which situations realign the facing. Sourced only from the cfg file; see
-    /// [`RealignCfg`]. All five switches are opt-in.
+    /// Four opt-in switches. All may change while the game is running.
     realign: RealignCfg,
     /// Frames left before the realign is allowed again after a direction input.
     realign_cooldown: u16,
@@ -95,8 +94,28 @@ pub struct Mod {
 }
 
 impl Mod {
-    pub fn realign_hooks(&self) -> (bool, bool) {
-        (self.realign.moving, self.realign.action)
+    pub fn realign_config(&self) -> RealignCfg {
+        self.realign
+    }
+
+    pub fn sync_realign(&mut self) {
+        let Some(next) = crate::realign_menu::current(self.realign) else { return };
+        if next == self.realign {
+            return;
+        }
+        // Drop requests from the previous frame before facing_probe::tick.
+        crate::features::facing_probe::cancel_hold();
+        if self.realign.guard && !next.guard {
+            self.release_pretend_w();
+        }
+        if next.moving != self.realign.moving {
+            // Do not turn an already-held sprint into a fresh dodge press.
+            self.step_input.advance(false, false);
+        }
+        if next.action != self.realign.action {
+            self.attack_turn = Default::default();
+        }
+        self.realign = next;
     }
 
     pub fn new(path: impl AsRef<Path>) -> anyhow::Result<Mod> {
@@ -816,7 +835,7 @@ impl Mod {
                 // never reproduced the vanilla turn animation; see
                 // `docs/转身动画接口调研.md` §7–§8. The realign is the direct
                 // yaw write: correct facing, no turn animation.
-                crate::features::facing_probe::hold_for(IDLE_HOLD_TICKS);
+                crate::features::facing_probe::hold_for(REALIGN_HOLD_TICKS);
             } else {
                 crate::features::facing_probe::cancel_hold();
             }
@@ -966,8 +985,6 @@ pub struct RealignCfg {
     pub guard: bool,
     /// Sprint key held without a direction.
     pub sprint: bool,
-    /// Standing still.
-    pub idle: bool,
     /// Attacking, casting a combat art or using a prosthetic.
     pub action: bool,
     /// Frames the realign stays cancelled after a direction input.
@@ -980,7 +997,6 @@ impl Default for RealignCfg {
             guard: false,
             moving: false,
             sprint: false,
-            idle: false,
             action: false,
             cooldown: DEFAULT_REALIGN_COOLDOWN,
         }
@@ -993,21 +1009,13 @@ pub(crate) fn realign_cfg_from_text(text: &str) -> RealignCfg {
         let Some((key, value)) = split_cfg_key_value(line) else {
             continue;
         };
-        let enabled = parse_cfg_bool(value);
-        match key.trim().to_ascii_lowercase().as_str() {
-            "防御回正" | "防御朝向回正" | "deflect realign" | "deflect realign enabled" | "pre-turn w" => {
-                cfg.guard = enabled;
+        let key = key.trim().to_ascii_lowercase();
+        if let Some(switch) = RealignSwitch::parse(&key) {
+            *switch.field(&mut cfg) = parse_cfg_bool(value);
+        } else if matches!(key.as_str(), "回正冷却" | "回正冷却帧" | "realign cooldown" | "realign cooldown frames") {
+            if let Some(frames) = parse_cfg_u16(value) {
+                cfg.cooldown = frames.min(MAX_REALIGN_COOLDOWN);
             }
-            "移动回正" | "movement realign" => cfg.moving = enabled,
-            "冲刺回正" | "sprint realign" | "sprint realign enabled" => cfg.sprint = enabled,
-            "站立回正" | "idle realign" | "standing realign" => cfg.idle = enabled,
-            "攻击回正" | "action realign" | "attack realign" => cfg.action = enabled,
-            "回正冷却" | "回正冷却帧" | "realign cooldown" | "realign cooldown frames" => {
-                if let Some(frames) = parse_cfg_u16(value) {
-                    cfg.cooldown = frames.min(MAX_REALIGN_COOLDOWN);
-                }
-            }
-            _ => {}
         }
     }
     cfg
@@ -1121,11 +1129,37 @@ fn realign_wanted(cfg: RealignCfg, moving: bool, blocking: bool, action: bool, s
     if sprinting {
         return cfg.sprint;
     }
-    cfg.idle
+    false
 }
 
-fn split_cfg_key_value(line: &str) -> Option<(&str, &str)> {
-    let body = line.trim().trim_start_matches('#').trim();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RealignSwitch {
+    Guard, Movement, Sprint, Attack,
+}
+
+impl RealignSwitch {
+    pub(crate) fn parse(key: &str) -> Option<Self> {
+        Some(match key {
+            "防御回正" | "防御回正朝向" | "防御朝向回正" | "deflect realign" | "deflect realign enabled" | "pre-turn w" => Self::Guard,
+            "移动回正" | "移动回正朝向" | "movement realign" => Self::Movement,
+            "冲刺回正" | "冲刺回正朝向" | "sprint realign" | "sprint realign enabled" => Self::Sprint,
+            "攻击回正" | "攻击回正朝向" | "action realign" | "attack realign" => Self::Attack,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn field(self, cfg: &mut RealignCfg) -> &mut bool {
+        match self {
+            Self::Guard => &mut cfg.guard,
+            Self::Movement => &mut cfg.moving,
+            Self::Sprint => &mut cfg.sprint,
+            Self::Attack => &mut cfg.action,
+        }
+    }
+}
+
+pub(crate) fn split_cfg_key_value(line: &str) -> Option<(&str, &str)> {
+    let body = line.trim_start_matches('\u{feff}').trim().trim_start_matches('#').trim();
     body.split_once([':', '：'])
 }
 
@@ -1339,21 +1373,20 @@ mod availability_tests {
     fn realign_switches_default_off_and_support_both_languages() {
         for text in ["", include_str!("../res/battle_instinct.cfg"), include_str!("../res/battle_instinct_zh.cfg")] {
             let cfg = realign_cfg_from_text(text);
-            assert!(!cfg.moving && !cfg.guard && !cfg.sprint && !cfg.idle && !cfg.action);
+            assert!(!cfg.moving && !cfg.guard && !cfg.sprint && !cfg.action);
             assert_eq!(cfg.cooldown, DEFAULT_REALIGN_COOLDOWN);
         }
         for text in [
-            "移动回正: 开\n防御回正: 开\n冲刺回正: 开\n站立回正: 开\n攻击回正: 开",
-            "movement realign: on\ndeflect realign: on\nsprint realign: on\nidle realign: on\naction realign: on",
+            "移动回正: 开\n防御回正: 开\n冲刺回正: 开\n攻击回正: 开",
+            "movement realign: on\ndeflect realign: on\nsprint realign: on\naction realign: on",
         ] {
             let cfg = realign_cfg_from_text(text);
-            assert!(cfg.moving && cfg.guard && cfg.sprint && cfg.idle && cfg.action);
+            assert!(cfg.moving && cfg.guard && cfg.sprint && cfg.action);
         }
 
-        let cfg = realign_cfg_from_text("deflect realign: off\n冲刺回正: 关\n站立回正：关");
+        let cfg = realign_cfg_from_text("deflect realign: off\n冲刺回正: 关");
         assert!(!cfg.guard, "deflect realign: off must disable the guard realign");
         assert!(!cfg.sprint, "冲刺回正: 关 must disable the sprint realign");
-        assert!(!cfg.idle, "站立回正：关 must disable the idle realign");
         assert!(!cfg.action, "untouched switches keep their default");
 
         // Cooldown is a frame count, with an optional unit word.
@@ -1437,31 +1470,29 @@ mod availability_tests {
         let all = RealignCfg {
             guard: true,
             sprint: true,
-            idle: true,
             action: true,
             ..RealignCfg::default()
         };
         // Walking always cancels, whatever the switches say.
         assert!(!realign_wanted(all, true, true, true, true, 0));
-        // Idle realign only after the cooldown has run out.
+        // Without an action, even an expired cooldown must never turn the player.
         assert!(!realign_wanted(all, false, false, false, false, 60));
         assert!(!realign_wanted(all, false, false, false, false, 1));
-        assert!(realign_wanted(all, false, false, false, false, 0));
+        assert!(!realign_wanted(all, false, false, false, false, 0));
         // Guard bypasses the cooldown, but only when the guard switch is on.
         assert!(realign_wanted(all, false, true, false, false, 60));
         let no_guard = RealignCfg { guard: false, ..all };
         assert!(!realign_wanted(no_guard, false, true, false, false, 60));
         assert!(!realign_wanted(no_guard, false, true, false, false, 0));
         // The other switches still gate their own situations after the cooldown.
-        let idle_only = RealignCfg {
+        let guard_only = RealignCfg {
             guard: true,
             sprint: false,
-            idle: true,
             action: false,
             ..all
         };
-        assert!(!realign_wanted(idle_only, false, false, true, false, 0));
-        assert!(!realign_wanted(idle_only, false, false, false, true, 0));
-        assert!(realign_wanted(idle_only, false, false, false, false, 0));
+        assert!(!realign_wanted(guard_only, false, false, true, false, 0));
+        assert!(!realign_wanted(guard_only, false, false, false, true, 0));
+        assert!(!realign_wanted(guard_only, false, false, false, false, 0));
     }
 }

@@ -11,6 +11,7 @@ mod features;
 mod frame;
 mod game;
 mod game_menu;
+mod realign_menu;
 mod hook_util;
 mod input;
 mod inventory;
@@ -377,7 +378,7 @@ fn modify(path: &Path) {
         menu_probe::start_menu_monitor();
         init_step(4, "reading config and creating Mod (this includes gamepad init)");
         let modification = Mod::new(&path)?;
-        let (move_realign, attack_turn) = modification.realign_hooks();
+        let realign = modification.realign_config();
         init_step(5, "Mod created");
         log::warn!(
             "perf: event-driven inventory refresh, WASD polling, physical W hook for pre-turn, dynamic mouse hook"
@@ -446,7 +447,9 @@ fn modify(path: &Path) {
                 load_console::print_line(&format!("  ✗ 朝向钩子安装失败，回正退回 3 帧 W: {error:#}"));
             }
         }
-        if attack_turn && !marker("facing_off.enable") {
+        let menu_enabled = !marker("disable_guard_menu.enable") && !marker("disable_realign_menu.enable");
+        // Install once, even with an all-off cfg. Input arms these hooks only when requested.
+        if (menu_enabled || realign.action) && !marker("facing_off.enable") {
             match features::facing_probe::attack_turn::install() {
                 Ok(()) => load_console::print_line("  ✔ 普攻转向只读记录已安装"),
                 Err(e) => {
@@ -455,7 +458,7 @@ fn modify(path: &Path) {
                 }
             }
         }
-        if (move_realign || attack_turn) && !marker("facing_off.enable") {
+        if (menu_enabled || realign.moving || realign.action) && !marker("facing_off.enable") {
             match features::facing_probe::movement::install() {
                 Ok(()) => load_console::print_line("  ✔ V6 移动与普攻瞄准钩子已安装"),
                 Err(e) => {
@@ -471,6 +474,13 @@ fn modify(path: &Path) {
         // Diagnostics: leave the facing alone entirely so vanilla behaviour can
         // be observed (the realign otherwise masks it every single frame).
         features::facing_probe::disable_realign(marker("facing_off.enable"));
+
+        if !marker("facing_off.enable") && menu_enabled {
+            if let Err(error) = realign_menu::install(path.clone(), realign) {
+                log::error!("realign-menu: {error:#}");
+                load_console::print_line(&format!("回正朝向菜单不可用，沿用配置文件 {error:#}"));
+            }
+        }
 
         if STATE.set(state).is_err() {
             log::error!("Failed to set STATE");
@@ -546,14 +556,14 @@ fn process_input(input_handler: *mut game::InputHandler, arg: usize) -> usize {
     if input_handler.action & action::ATTACK != 0 && core::plain_attack_input(input_handler.action) {
         features::facing_probe::cancel_hold();
     }
-    features::facing_probe::tick();
-
     if GAMEPLAY_LOGIC_ENABLED.load(Ordering::Acquire) && !crate::ui::overlay_open() {
         if let Some(state) = STATE.get() {
             // Safety: the guard prevents concurrent/re-entrant access. The UI and
             // background threads never read or mutate `Mod`.
             if let Some(_guard) = InputAccessGuard::acquire() {
                 let modification = unsafe { &mut *state.modification.get() };
+                modification.sync_realign();
+                features::facing_probe::tick();
                 modification.process_input(input_handler);
             }
         }

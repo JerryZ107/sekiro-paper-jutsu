@@ -36,8 +36,15 @@ const GROUND_STEP: &str = include_str!("ground_step.hks");
 
 fn camera_steps(game: &Path) -> Result<bool> {
     let cfg = game.join("battle_instinct.cfg");
-    Ok(cfg.try_exists()? && !game.join("facing_off.enable").try_exists()?
-        && crate::core::realign_cfg_from_text(&fs::read_to_string(cfg)?).moving)
+    if !cfg.try_exists()? || game.join("facing_off.enable").try_exists()? {
+        return Ok(false);
+    }
+    // With no direction hint the merged HKS executes the original unlocked step.
+    // Prepare it even when starting with movement off so toggles need no file writes.
+    if !game.join("disable_guard_menu.enable").try_exists()? && !game.join("disable_realign_menu.enable").try_exists()? {
+        return Ok(true);
+    }
+    Ok(crate::core::realign_cfg_from_text(&fs::read_to_string(cfg)?).moving)
 }
 
 // Only exchange the unlocked body. Keep custom events after the selectors,
@@ -325,6 +332,25 @@ fn run(game: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movement_menu_prepares_steps_even_when_starting_off() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("bi-cam-{}", SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
+        fs::create_dir(&dir)?;
+        let cfg = dir.join("battle_instinct.cfg");
+        assert!(!camera_steps(&dir)?);
+        fs::write(&cfg, include_str!("../res/battle_instinct_zh.cfg"))?;
+        assert!(camera_steps(&dir)?);
+        fs::write(&cfg, "移动回正朝向: 开")?;
+        assert!(camera_steps(&dir)?);
+        let off = dir.join("facing_off.enable");
+        fs::write(&off, "")?;
+        assert!(!camera_steps(&dir)?);
+        fs::remove_file(off)?;
+        fs::remove_file(cfg)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn camera_step_preserves_other_mods_and_round_trips() -> Result<()> {
