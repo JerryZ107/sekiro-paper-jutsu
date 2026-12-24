@@ -47,7 +47,24 @@ with tempfile.TemporaryDirectory() as d:
     run("--check")
     assert not empty.exists()
     run()
-    assert snapshot(empty) == snapshot(Path("third_party/ashina_step"))
+    clean = snapshot(empty)
+    expected = snapshot(Path("third_party/ashina_step"))
+    step = b'                FireEvent("W_GroundStepAttack")'
+    nl = b"\r\n" if b"\r\n" in expected[script] else b"\n"
+    route = nl.join([
+        b'                -- BI left sidestep attack',
+        b'                if current_hkb_state == HKB_STATE_GROUND_STEP and hkbGetVariable("Selector_GroundJumpType") == 6 then',
+        b'                    FireEvent("W_GroundAttackCombo3")',
+        b'                elseif current_hkb_state == HKB_STATE_GROUND_STEP and hkbGetVariable("Selector_GroundJumpType") == 7 then',
+        b'                    SetVariable("Selector_DeflectedDir", SELECTOR_DEFLECTED_DIR_R)',
+        b'                    FireEvent("W_EasyDeflectedAtk")',
+        b'                else',
+        b'    ' + step,
+        b'                end',
+    ])
+    assert expected[script].count(step) == 2
+    expected[script] = expected[script].replace(step, route)
+    assert clean == expected
     assert b"Pending: 0" in run()
     print("Clean install and repeat passed")
 
@@ -73,7 +90,7 @@ with tempfile.TemporaryDirectory() as d:
     backups = list((root / "BI-step-backup").glob("*/action/script/c0000_transition.hks"))
     assert len(backups) == 1 and backups[0].read_bytes() == original
     assert (custom / "untouched.dat").read_bytes() == b"game data"
-    assert snapshot(empty) == snapshot(Path("third_party/ashina_step"))
+    assert snapshot(empty) == clean
     before = snapshot(root)
     assert b"Pending: 0" in run()
     assert snapshot(root) == before

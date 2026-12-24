@@ -135,6 +135,40 @@ static class AppendSteps
         return bytes;
     }
 
+    // Selector 6 also means a diagonal jump outside GroundStep. Keep the
+    // existing step-attack window and priority in both ground attack paths.
+    static byte[] RouteSidestepAttacks(byte[] input)
+    {
+        string s = Utf8.GetString(input);
+        string nl = s.Contains("\r\n") ? "\r\n" : "\n";
+        const string start = "elseif next_behavior == BEH_A_GROUND_ATTACK then";
+        const string end = "elseif next_behavior == BEH_A_GROUND_RELEASE_ATTACK then";
+        int a = s.IndexOf(start, StringComparison.Ordinal);
+        int b = s.IndexOf(end, StringComparison.Ordinal);
+        Require(a >= 0 && b > a && a == s.LastIndexOf(start, StringComparison.Ordinal)
+            && b == s.LastIndexOf(end, StringComparison.Ordinal), "Ambiguous ground attack dispatcher");
+        string body = s[a..b];
+        string gate = "elseif env(3036, SP_EF_REF_TAE_TRANSITION_STEP_ATTACK) == TRUE then" + nl;
+        const string attack = "                FireEvent(\"W_GroundStepAttack\")";
+        const string marker = "-- BI left sidestep attack";
+        string left = gate + "                " + marker + nl
+            + "                if current_hkb_state == HKB_STATE_GROUND_STEP and hkbGetVariable(\"Selector_GroundJumpType\") == 6 then" + nl
+            + "                    FireEvent(\"W_GroundAttackCombo3\")" + nl;
+        string fallback = "                else" + nl + "    " + attack + nl + "                end" + nl;
+        // Resurrection's first cut (AtkParam_Pc 5000010) has deflectedAction 1.
+        // Set the selector explicitly: no preceding guard reaction set it here.
+        string routed = left
+            + "                elseif current_hkb_state == HKB_STATE_GROUND_STEP and hkbGetVariable(\"Selector_GroundJumpType\") == 7 then" + nl
+            + "                    SetVariable(\"Selector_DeflectedDir\", SELECTOR_DEFLECTED_DIR_R)" + nl
+            + "                    FireEvent(\"W_EasyDeflectedAtk\")" + nl + fallback;
+        Require(body.Split("SP_EF_REF_TAE_TRANSITION_STEP_ATTACK").Length == 3,
+            "Unexpected step attack windows");
+        if (body.Split(routed).Length == 3) return input;
+        string original = body.Contains(marker) ? left + fallback : gate + attack + nl;
+        Require(body.Split(original).Length == 3, "Custom step attack dispatcher");
+        return Utf8.GetBytes(s[..a] + body.Replace(original, routed) + s[b..]);
+    }
+
     static byte[] AppendScript(byte[] input)
     {
         string s = Utf8.GetString(input);
@@ -194,6 +228,7 @@ static class AppendSteps
             byte[] fallback = Resource(rel);
             byte[] result = old == null || old.AsSpan().SequenceEqual(fallback)
                 ? fallback : rel == Script ? AppendScript(old) : AppendBinder(rel, old, fallback);
+            if (rel == Script) result = RouteSidestepAttacks(result);
             if (old != null && old.AsSpan().SequenceEqual(result)) {
                 Console.WriteLine("already present");
                 continue;
