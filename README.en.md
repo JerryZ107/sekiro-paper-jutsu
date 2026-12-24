@@ -8,6 +8,10 @@
 
 A personal fork of [dec32/sekiro-battle-instinct](https://github.com/dec32/sekiro-battle-instinct), focused on paper-doll damage mitigation and more flexible keybinding configuration. The in-game UI architecture is inspired by [kargoshakar/SekiroImGuiCustom](https://github.com/kargoshakar/SekiroImGuiCustom).
 
+**Movement, deflect, sprint, idle and action realignment are all off by default.** Set individual switches to `on` in `battle_instinct.cfg` and restart the game. Existing explicit settings still apply.
+
+With `movement realign` enabled, unlocked movement and directional steps face the camera direction. You can enable `action realign` independently. When unlocked and without directional input, normal attacks use V6 virtual aim to follow the live camera for up to 60 frames. Directional input takes over for the rest of that attack.
+
 ## 1. MOD Overview
 
 ### 1.1 Combat-Art Keybindings

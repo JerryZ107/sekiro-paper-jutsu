@@ -8,7 +8,9 @@
 
 基于 [dec32/sekiro-battle-instinct](https://github.com/dec32/sekiro-battle-instinct) 的个人衍生版，主打纸人替伤与更自由的键位配置；内置 UI 架构借鉴自 [kargoshakar/SekiroImGuiCustom](https://github.com/kargoshakar/SekiroImGuiCustom)。
 
-**移动回正当前采用 V6。** 未锁定时，普通移动和有方向的垫步以镜头前方为正面。V7 实验版把目标固定在场景中，横移时角色会逐渐转向该点。实测反馈是 V6 更跟手，因此恢复 V6。详见[移动回正调研](docs/锁定移动动作接口调研.md#61-v6-当前实现与可扩展动作)。
+**移动、防御、冲刺、站立和攻击回正默认全部关闭。** 在 `battle_instinct.cfg` 中按需将对应选项改为 `开`，重启游戏后生效。已有配置中的显式设置继续有效。
+
+启用移动回正后，未锁定时的普通移动和有方向的垫步以镜头前方为正面。攻击回正可独立开启。无锁定、无方向输入时，普通攻击起手后最多 60 帧内通过 V6 虚拟瞄准实时跟随镜头。手动输入方向会接管本次攻击。
 
 ## 一、MOD 介绍
 

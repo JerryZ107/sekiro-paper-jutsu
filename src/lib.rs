@@ -377,7 +377,7 @@ fn modify(path: &Path) {
         menu_probe::start_menu_monitor();
         init_step(4, "reading config and creating Mod (this includes gamepad init)");
         let modification = Mod::new(&path)?;
-        let move_realign = modification.movement_realign_enabled();
+        let (move_realign, attack_turn) = modification.realign_hooks();
         init_step(5, "Mod created");
         log::warn!(
             "perf: event-driven inventory refresh, WASD polling, physical W hook for pre-turn, dynamic mouse hook"
@@ -446,12 +446,21 @@ fn modify(path: &Path) {
                 load_console::print_line(&format!("  ✗ 朝向钩子安装失败，回正退回 3 帧 W: {error:#}"));
             }
         }
-        if move_realign && !marker("facing_off.enable") {
+        if attack_turn && !marker("facing_off.enable") {
+            match features::facing_probe::attack_turn::install() {
+                Ok(()) => load_console::print_line("  ✔ 普攻转向只读记录已安装"),
+                Err(e) => {
+                    log::error!("ATTACK_TURN disabled: {e:#}");
+                    load_console::print_line(&format!("  ✗ 普攻转向记录不可用 {e:#}"));
+                }
+            }
+        }
+        if (move_realign || attack_turn) && !marker("facing_off.enable") {
             match features::facing_probe::movement::install() {
-                Ok(()) => load_console::print_line("  ✔ 移动回正已安装"),
+                Ok(()) => load_console::print_line("  ✔ V6 移动与普攻瞄准钩子已安装"),
                 Err(e) => {
                     log::error!("movement realign disabled: {e:#}");
-                    load_console::print_line(&format!("  ✗ 移动回正未启用 {e:#}"));
+                    load_console::print_line(&format!("  ✗ V6 移动与普攻瞄准不可用 {e:#}"));
                 }
             }
         }
@@ -531,8 +540,12 @@ fn process_input(input_handler: *mut game::InputHandler, arg: usize) -> usize {
         input_handler.as_mut().expect("input_handler is null")
     };
 
-    // Diagnostic only, and a no-op unless `facing_probe.enable` exists.
     features::facing_probe::movement::disarm();
+    features::facing_probe::attack_turn::disarm();
+    // Drop the prior frame's hold before tick can snap a normal attack's starting yaw.
+    if input_handler.action & action::ATTACK != 0 && core::plain_attack_input(input_handler.action) {
+        features::facing_probe::cancel_hold();
+    }
     features::facing_probe::tick();
 
     if GAMEPLAY_LOGIC_ENABLED.load(Ordering::Acquire) && !crate::ui::overlay_open() {

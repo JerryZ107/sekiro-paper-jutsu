@@ -66,6 +66,13 @@ pub fn disarm() {
     STEP_PENDING.store(0, Ordering::Release);
 }
 
+// Each attack tick either yields completely to native input or uses V6's
+// live camera point. Never carry a directional step snap into an attack.
+pub(super) fn attack(owner: usize, auto: bool) {
+    STEP_PENDING.store(0, Ordering::Release);
+    PLAYER.store(if auto { owner } else { 0 }, Ordering::Release);
+}
+
 pub fn input(allowed: bool, held: u16, dodge: bool) -> bool {
     if ORIGINAL.get().is_none() || super::realign_disabled() {
         return false;
@@ -152,11 +159,25 @@ unsafe fn target(ctrl: *mut u8) -> Option<(Point, f32, Option<f32>)> {
 unsafe extern "system" fn detour(man: *mut u8, dt: f32, ctrl: *mut u8, pad: *mut u8) {
     let Some(original) = ORIGINAL.get() else { return };
     unsafe {
+        let trace = super::attack_turn::trace(ctrl);
         let Some((point, yaw, before)) = target(ctrl) else {
-            return original(man, dt, ctrl, pad);
+            original(man, dt, ctrl, pad);
+            if let Some(id) = trace {
+                log::info!("ATTACK_V6 id={id} call=Free turn={:.2} move=({:.2},{:.2})",
+                    man.add(0x24).cast::<f32>().read().to_degrees(),
+                    man.add(0x10).cast::<f32>().read(), man.add(0x18).cast::<f32>().read());
+            }
+            return;
         };
         let aim = std::mem::transmute::<usize, Aim>(AIM);
         aim(man, dt, ctrl, pad, &point, 1);
+        if let Some(id) = trace {
+            let angle = man.add(0x44).cast::<f32>().read();
+            log::info!("ATTACK_V6 id={id} call=Aim camera={:.2} error={:.2} turn={:.2}",
+                yaw.to_degrees(), wrap_pi(angle - yaw - std::f32::consts::PI).to_degrees(),
+                man.add(0x24).cast::<f32>().read().to_degrees());
+            return;
+        }
         let n = SAMPLES.fetch_add(1, Ordering::Relaxed);
         if before.is_some() || n < 8 || n % 15 == 0 || super::LOG_ENABLED.load(Ordering::Relaxed) {
             let read = |offset| man.add(offset).cast::<f32>().read();

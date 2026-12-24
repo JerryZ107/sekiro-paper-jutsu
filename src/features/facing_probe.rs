@@ -23,6 +23,7 @@
 //! | `facing_anim.enable` | log the live animation id whenever it changes |
 //! | `facing_off.enable` | leave the facing completely alone (observe vanilla behaviour) |
 
+pub mod attack_turn;
 pub mod movement;
 
 use std::{
