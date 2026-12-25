@@ -18,7 +18,7 @@
 
 ## 2. Download
 
-Download the installer below from [GitHub Releases](https://github.com/JerryZ107/sekiro-paper-jutsu/releases), and install it to the folder that contains `sekiro.exe`.
+Download the installer below from [GitHub Releases](https://github.com/JerryZ107/sekiro-spirit-jutsu/releases), and install it to the folder that contains `sekiro.exe`.
 
 ![Installer](install.jpg)
 

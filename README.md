@@ -18,7 +18,7 @@
 
 ## 2. 下载方式
 
-在 [GitHub Releases](https://github.com/JerryZ107/sekiro-paper-jutsu/releases) 处下载如下安装器，安装至 `sekiro.exe` 所在目录即可。
+在 [GitHub Releases](https://github.com/JerryZ107/sekiro-spirit-jutsu/releases) 处下载如下安装器，安装至 `sekiro.exe` 所在目录即可。
 
 ![安装器](install.jpg)
 
