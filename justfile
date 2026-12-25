@@ -1,4 +1,4 @@
-﻿install *args:
+install *args:
     cargo build {{args}}
     cp "./target/debug/sekiro_battle_instinct.dll" "C:/Program Files (x86)/Steam/steamapps/common/Sekiro/dinput8.dll"
 
@@ -48,7 +48,7 @@ release:
     just pack
     git tag -d nightly || true
     git push --delete origin nightly || true
-    gh release create nightly "./battle-instinct_zh.zip" "./battle-instinct_en.zip" -t "Nightly Build" -n "Nightly Build"
+    gh release create nightly "./SpiritJutsu_zh.zip" "./SpiritJutsu_en.zip" -t "Nightly Build" -n "Nightly Build"
 
 # ---- 纸人 / 血纸人（Spirit Emblem）参数补丁 -----------------------------------------
 # DLL 实时修正纸人上限；脚本写入初始纸人、临时纸人上限、纸人漂流数量与成长浮点。

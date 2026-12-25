@@ -1,7 +1,5 @@
 # 魄术 SpiritJutsu
 
-<h4>所谓魄术，乃是生死间淬炼之本能，于战斗中不断磨砺的獠牙。<br>An instinct tempered between life and death. A fang honed in battle.</h4>
-
 **简体中文** | [English](README.en.md)
 
 ## 1. MOD 改动公告

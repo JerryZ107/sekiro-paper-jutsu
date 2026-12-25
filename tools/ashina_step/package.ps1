@@ -22,6 +22,6 @@ foreach ($lang in 'zh','en') {
     }
     New-Item -ItemType Directory -Path "$stage/mods/param/gameparam" | Out-Null
     Copy-Item -LiteralPath "$root/third_party/gameparam/gameparam.parambnd.dcx" -Destination "$stage/mods/param/gameparam"
-    Compress-Archive -Path "$stage/*" -DestinationPath "$root/battle-instinct_$lang.zip" -Force
-    Compress-Archive -LiteralPath "$stage/AshinaStep.exe","$stage/README.txt" -DestinationPath "$root/battle-instinct_ashina-step_$lang.zip" -Force
+    Compress-Archive -Path "$stage/*" -DestinationPath "$root/SpiritJutsu_$lang.zip" -Force
+    Compress-Archive -LiteralPath "$stage/AshinaStep.exe","$stage/README.txt" -DestinationPath "$root/SpiritJutsu_ashina-step_$lang.zip" -Force
 }

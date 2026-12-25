@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as d:
     shutil.copy2(game / "oo2core_6_win64.dll", root)
     for lang in ("zh", "en"):
         for suffix in ("", "ashina-step_"):
-            with ZipFile(f"battle-instinct_{suffix}{lang}.zip") as archive:
+            with ZipFile(f"SpiritJutsu_{suffix}{lang}.zip") as archive:
                 assert archive.testzip() is None
                 assert not any(name.replace("\\", "/").startswith(("mods/chr/", "mods/action/")) or "keybinds" in name
                                for name in archive.namelist())
