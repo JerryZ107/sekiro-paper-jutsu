@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as d:
     route = nl.join([
         b'                -- BI left sidestep attack',
         b'                if current_hkb_state == HKB_STATE_GROUND_STEP and hkbGetVariable("Selector_GroundJumpType") == 6 then',
-        b'                    FireEvent("W_GroundAttackCombo3")',
+        b'                    _BI_FireLeftAttack()',
         b'                elseif current_hkb_state == HKB_STATE_GROUND_STEP and hkbGetVariable("Selector_GroundJumpType") == 7 then',
         b'                    SetVariable("Selector_DeflectedDir", SELECTOR_DEFLECTED_DIR_R)',
         b'                    FireEvent("W_EasyDeflectedAtk")',
@@ -64,6 +64,13 @@ with tempfile.TemporaryDirectory() as d:
     ])
     assert expected[script].count(step) == 2
     expected[script] = expected[script].replace(step, route)
+    helper = Path(__file__).with_name("left_attack.hks").read_bytes().replace(b"\r\n", b"\n").replace(b"\n", nl)
+    validate = b"function Validate(current_hkb_state)"
+    pick = b"        local nextBehavior = f2_local0()"
+    press = b"[BEH_A_GROUND_ATTACK] = function (current_hkb_state)" + nl + b"    if (env(1106, ACTION_ARM_ATTACK) == TRUE or "
+    expected[script] = (expected[script].replace(validate, helper + nl + validate)
+        .replace(pick, pick + nl + b"        nextBehavior = _BI_LeftAttackDecision(current_hkb_state, nextBehavior)")
+        .replace(press, press + b"_BI_LeftAttackPending and _BI_LeftAttackWindow(current_hkb_state) or "))
     assert clean == expected
     assert b"Pending: 0" in run()
     print("Clean install and repeat passed")

@@ -163,10 +163,26 @@ static class AppendSteps
             + "                    FireEvent(\"W_EasyDeflectedAtk\")" + nl + fallback;
         Require(body.Split("SP_EF_REF_TAE_TRANSITION_STEP_ATTACK").Length == 3,
             "Unexpected step attack windows");
-        if (body.Split(routed).Length == 3) return input;
-        string original = body.Contains(marker) ? left + fallback : gate + attack + nl;
+        string updated = routed.Replace("FireEvent(\"W_GroundAttackCombo3\")", "_BI_FireLeftAttack()");
+        string helper = Utf8.GetString(Resource("left_attack.hks")).ReplaceLineEndings(nl) + nl;
+        const string validate = "function Validate(current_hkb_state)";
+        const string pick = "        local nextBehavior = f2_local0()";
+        string decision = pick + nl + "        nextBehavior = _BI_LeftAttackDecision(current_hkb_state, nextBehavior)";
+        string press = "[BEH_A_GROUND_ATTACK] = function (current_hkb_state)" + nl
+            + "    if (env(1106, ACTION_ARM_ATTACK) == TRUE or ";
+        string buffered = press + "_BI_LeftAttackPending and _BI_LeftAttackWindow(current_hkb_state) or ";
+        Require(s.Split(validate).Length == 2 && s.Split(pick).Length == 2 && s.Split(press).Length == 2,
+            "Custom attack validation");
+        if (body.Split(updated).Length == 3) {
+            Require(s.Contains(helper + validate) && s.Contains(decision) && s.Contains(buffered),
+                "Modified left attack validation");
+            return input;
+        }
+        Require(!s.Contains("_BI_LeftAttack") && !s.Contains("_BI_FireLeftAttack"), "Partial left attack patch");
+        string original = body.Contains(routed) ? routed : body.Contains(marker) ? left + fallback : gate + attack + nl;
         Require(body.Split(original).Length == 3, "Custom step attack dispatcher");
-        return Utf8.GetBytes(s[..a] + body.Replace(original, routed) + s[b..]);
+        s = s[..a] + body.Replace(original, updated) + s[b..];
+        return Utf8.GetBytes(s.Replace(validate, helper + validate).Replace(pick, decision).Replace(press, buffered));
     }
 
     static byte[] AppendScript(byte[] input)

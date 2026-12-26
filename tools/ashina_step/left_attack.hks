@@ -1,0 +1,26 @@
+-- Keep a validated press only while this left step can still attack.
+function _BI_LeftAttackWindow(state)
+    return state == HKB_STATE_GROUND_STEP and hkbGetVariable("Selector_GroundJumpType") == 6
+        and env(3036, SP_EF_REF_TAE_TRANSITION_STEP_ATTACK) == TRUE
+end
+
+function _BI_LeftAttackDecision(state, behavior)
+    _BI_LeftAttackPending = false
+    if behavior == BEH_A_GROUND_ATTACK and _BI_LeftAttackWindow(state) then
+        local duration = env(1108, ACTION_ARM_ATTACK)
+        if duration > 0 and duration < 150 then
+            _BI_LeftAttackPending = true
+            return BEH_NONE
+        end
+    end
+    return behavior
+end
+
+function _BI_FireLeftAttack()
+    if env(1108, ACTION_ARM_ATTACK) >= 150 then
+        SetVariable("Selector_GroundJumpType", SELECTOR_GROUND_JUMP_TYPE_LEFTSIDE)
+        FireEvent("W_GroundStepAttack")
+    else
+        FireEvent("W_GroundAttackCombo3")
+    end
+end

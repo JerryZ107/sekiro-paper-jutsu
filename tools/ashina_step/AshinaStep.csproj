@@ -8,7 +8,7 @@
     <BuildWithManualDependencyResolution>true</BuildWithManualDependencyResolution>
   </PropertyGroup>
   <ItemGroup>
-    <EmbeddedResource Include="../../third_party/ashina_step/chr/*.dcx;../../third_party/ashina_step/action/script/*.hks;ashina_step.hks">
+    <EmbeddedResource Include="../../third_party/ashina_step/chr/*.dcx;../../third_party/ashina_step/action/script/*.hks;ashina_step.hks;left_attack.hks">
       <LogicalName>%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
