@@ -3,7 +3,7 @@ use crate::{
     core::{RealignCfg, RealignSwitch, realign_cfg_from_text, split_cfg_key_value},
     hook_util, menu_probe,
 };
-use RealignSwitch::{Attack, Guard, Movement, Sprint};
+use RealignSwitch::{CameraLock, Guard, Sprint};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::c_void,
@@ -33,7 +33,7 @@ static TICK: OnceLock<Tick> = OnceLock::new();
 static CONFIG: OnceLock<PathBuf> = OnceLock::new();
 // The game retains a byte pointer at widget+7d0. Only its menu thread
 // touches that byte. Publish a separate snapshot for gameplay.
-const ROWS: [RealignSwitch; 4] = [Guard, Movement, Sprint, Attack];
+const ROWS: [RealignSwitch; 3] = [CameraLock, Sprint, Guard];
 static MENU: [AtomicU8; ROWS.len()] = [const { AtomicU8::new(0) }; ROWS.len()];
 const UNINITIALIZED: u8 = 0xff;
 static LIVE: AtomicU8 = AtomicU8::new(UNINITIALIZED);
@@ -41,19 +41,17 @@ static LIVE: AtomicU8 = AtomicU8::new(UNINITIALIZED);
 impl RealignSwitch {
     fn name(self) -> &'static str {
         match self {
-            Guard => "防御回正朝向",
-            Movement => "移动回正朝向",
-            Sprint => "冲刺回正朝向",
-            Attack => "攻击回正朝向",
+            Guard => "防御回正",
+            CameraLock => "锁定视角朝向",
+            Sprint => "冲刺回正",
         }
     }
 
     fn help(self) -> windows::core::PCWSTR {
         match self {
             Guard => w!("未锁定且无方向输入时，防御或弹反使角色面向镜头前方"),
-            Movement => w!("未锁定时，普通移动和有方向的垫步以镜头前方为正面"),
+            CameraLock => w!("角色朝向镜头水平前方，镜头仍可自由转动，锁定敌人时优先朝向敌人"),
             Sprint => w!("未锁定且无方向输入时，按住冲刺使角色面向镜头前方"),
-            Attack => w!("未锁定时，攻击、使用流派技能或忍具可朝向镜头前方，手动方向输入优先"),
         }
     }
 
@@ -161,10 +159,9 @@ unsafe fn append(page: usize, row: RealignSwitch, byte: &AtomicU8) {
         if count == 2 && choices[0] as u8 == 1 && choices[0x78 / 8] as u8 == 0 {
             // Native strings borrow their UTF-16 storage after the constructor returns.
             labels[0x40 / 8] = match row {
-                Guard => w!("防御回正朝向"),
-                Movement => w!("移动回正朝向"),
-                Sprint => w!("冲刺回正朝向"),
-                Attack => w!("攻击回正朝向"),
+                Guard => w!("防御回正"),
+                CameraLock => w!("锁定视角朝向"),
+                Sprint => w!("冲刺回正"),
             }
             .as_ptr() as usize;
             labels[0x78 / 8] = row.help().as_ptr() as usize;
@@ -296,7 +293,7 @@ mod tests {
             ..Default::default()
         };
         let mut text = String::from("回正冷却: 83帧\n");
-        for mask in (0..16).chain((0..16).rev()) {
+        for mask in (0..8).chain((0..8).rev()) {
             let expected = snapshot(cfg, mask);
             for (i, row) in ROWS.into_iter().enumerate() {
                 let on = mask & (1 << i) != 0;
@@ -305,13 +302,13 @@ mod tests {
                 assert_eq!(realign_cfg_from_text(&text), cfg);
             }
             assert_eq!(cfg, expected);
-            assert_eq!(text.lines().count(), 5);
+            assert_eq!(text.lines().count(), 4);
         }
     }
 
     #[test]
     fn old_config_names_round_trip_independently() {
-        let text = "防御回正: 开\n移动回正: 开\n冲刺回正: 开\n攻击回正: 开\n回正冷却: 47\n";
+        let text = "防御回正朝向: 开\n锁定视角朝向: 开\n冲刺回正朝向: 开\n攻击回正: 开\n回正冷却: 47\n";
         for (i, row) in ROWS.into_iter().enumerate() {
             let disabled = edited(text, row, false);
             let cfg = realign_cfg_from_text(&disabled);
@@ -322,7 +319,7 @@ mod tests {
                         cooldown: 47,
                         ..Default::default()
                     },
-                    15 ^ (1 << i)
+                    7 ^ (1 << i)
                 )
             );
             assert_eq!(edited(&disabled, row, true), text);
@@ -341,7 +338,7 @@ mod tests {
         assert_eq!(edited("防御回正：", Guard, true), "防御回正：开");
         assert_eq!(
             edited("冲刺回正: 关\r\n# end", Guard, true),
-            "冲刺回正: 关\r\n# end\r\n防御回正朝向: 开\r\n"
+            "冲刺回正: 关\r\n# end\r\n防御回正: 开\r\n"
         );
     }
     #[test]

@@ -33,6 +33,7 @@ pub(crate) const NATIVE_CONFIG: &str = "BI-native/pwsh.txt";
 const PAPER: &str = include_str!("../tools/patch_paper_params.ps1");
 const MERGER: &str = include_str!("../tools/ashina_step/build_native_skills.ps1");
 const STAMP: &str = "battle_instinct_step.stamp";
+#[cfg(test)]
 use crate::ground_merge::{GROUND_STEP, merge_ground_step};
 
 pub(super) fn managed(game: &Path) -> Result<bool> {
@@ -56,27 +57,13 @@ pub(super) fn managed(game: &Path) -> Result<bool> {
     }
 }
 
-fn camera_steps(game: &Path) -> Result<bool> {
-    let cfg = game.join("battle_instinct.cfg");
-    if !cfg.try_exists()? || game.join("facing_off.enable").try_exists()? {
-        return Ok(false);
-    }
-    // With no direction hint the merged HKS executes the original unlocked step.
-    // Prepare it even when starting with movement off so toggles need no file writes.
-    if !game.join("disable_guard_menu.enable").try_exists()?
-        && !game.join("disable_realign_menu.enable").try_exists()?
-    {
-        return Ok(true);
-    }
-    Ok(crate::core::realign_cfg_from_text(&fs::read_to_string(cfg)?).moving)
-}
-
-fn stage_ground_step(stage: &Path, mods: &Path, enabled: bool) -> Result<()> {
+// Use the same guarded HKS merge as the managed installer.
+fn stage_ground_step(stage: &Path, mods: &Path) -> Result<()> {
     let name = FILES[3];
     let pending = stage.join("pending").join(name);
     let prepared = pending.try_exists()?;
     let source = fs::read_to_string(if prepared { pending.clone() } else { mods.join(name) })?;
-    if let Some(merged) = merge_ground_step(&source, enabled)? {
+    if let Some(merged) = crate::ground_merge::merge_camera_actions(&source)? {
         if !prepared {
             let backup = stage.join(name);
             fs::create_dir_all(backup.parent().unwrap())?;
@@ -101,8 +88,7 @@ fn target(game: &Path, s: &str) -> Result<PathBuf> {
 // Content changes invalidate the cache even if an archive preserved its timestamps.
 fn fingerprint(game: &Path, mods: &Path) -> Result<String> {
     let mut h = DefaultHasher::new();
-    GROUND_STEP.hash(&mut h);
-    camera_steps(game)?.hash(&mut h);
+    include_str!("ground_merge.rs").hash(&mut h);
     let exe = fs::metadata(game.join("AshinaStep.exe"))?;
     (exe.len(), exe.modified()?).hash(&mut h);
     let ini = game.join("modengine.ini");
@@ -283,17 +269,10 @@ fn install_resources(game: &Path) -> Result<(usize, bool)> {
         return Err(e);
     }
     let mods = target(game, &fs::read_to_string(stage.join("target.txt"))?)?;
-    let cfg = game.join("battle_instinct.cfg");
-    let before = fs::read(&cfg).ok();
-    let enabled = camera_steps(game)?;
-    stage_ground_step(&stage, &mods, enabled)?;
+    stage_ground_step(&stage, &mods)?;
     if game.join(NATIVE_CONFIG).try_exists()? {
         prepare_skills(game, &mods, &stage)?;
     }
-    ensure!(
-        before == fs::read(&cfg).ok() && camera_steps(game)? == enabled,
-        "移动回正设置在合并期间已改变"
-    );
     for name in FILES.into_iter().chain(NATIVE_FILES) {
         ensure!(
             crate::mod_path::directory(game, name)? == mods.join(name),
@@ -359,28 +338,6 @@ fn run(game: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn movement_menu_prepares_steps_even_when_starting_off() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!(
-            "bi-cam-{}",
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-        fs::create_dir(&dir)?;
-        let cfg = dir.join("battle_instinct.cfg");
-        assert!(!camera_steps(&dir)?);
-        fs::write(&cfg, include_str!("../res/battle_instinct_zh.cfg"))?;
-        assert!(camera_steps(&dir)?);
-        fs::write(&cfg, "移动回正朝向: 开")?;
-        assert!(camera_steps(&dir)?);
-        let off = dir.join("facing_off.enable");
-        fs::write(&off, "")?;
-        assert!(!camera_steps(&dir)?);
-        fs::remove_file(off)?;
-        fs::remove_file(cfg)?;
-        fs::remove_dir(dir)?;
-        Ok(())
-    }
 
     #[test]
     fn camera_step_preserves_other_mods_and_round_trips() -> Result<()> {

@@ -25,7 +25,7 @@ fn main() -> Result<()> {
         fs::write(path, merged)?;
     }
     let path = root.join("action/script/c0000_transition.hks");
-    if let Some(out) = ground_merge::merge_ground_step(&fs::read_to_string(&path)?, true)? {
+    if let Some(out) = ground_merge::merge_camera_actions(&fs::read_to_string(&path)?)? {
         fs::write(path, out)?;
     }
     Ok(())

@@ -67,7 +67,8 @@ Hook 一览：
 | --- | --- | --- | --- |
 | `process_input` | `lib.rs` `modify()` | `lib.rs::process_input` | 每帧输入编排：原函数之前跑 `Mod` 逻辑，之后处理 pretend-W |
 | 玩家伤害反应 | `features/flow.rs::install_damage_hook` | `features/flow.rs::damage_reaction_detour` | 纸人替伤、忍杀造纸、心流共享的伤害事件源 |
-| 相机更新 | `features/facing_probe.rs::install` | `facing_probe` 内部 | 取相机 yaw，供朝向回正写回 |
+| 相机更新 | `features/facing_probe.rs::install` | `facing_probe` 内部 | 取相机 yaw，供锁定视角朝向构造虚拟目标 |
+| 锁目标管理器更新 | `features/facing_probe/pseudo_lock.rs::install` | `pseudo_lock` 内部 | 无真实锁定时写入虚拟锁定目标（玩家伪锁定） |
 | 主菜单 dialog ctor | `game_menu.rs::install_hooks` | `game_menu` 内部 | 读主菜单选中项 UID，供键位编辑器绑定 |
 | Present / Present1 / ResizeBuffers / GetRawInputData / SetCursorPos / ClipCursor / WndProc | `ui/game_overlay.rs::install` | `ui/game_overlay.rs` | Overlay 渲染与鼠标键盘路由 |
 
@@ -86,7 +87,7 @@ flowchart TD
   MP --> F2["读方向/手柄 → ActionFrame → ComboWindow<br/>3→2→1 最长后缀匹配"]
   F2 --> F3["Release::Art → 流派招式"]
   F2 --> F4["Release::Tool → prosthetic.arm_tool"]
-  MP --> F5["朝向回正 / 义手忍具状态机 / 招式排队注入"]
+  MP --> F5["义手忍具状态机 / 招式排队注入 / 伪锁定开关"]
   PI --> ORIG["PROCESS_INPUT_ORIG(input_handler, arg)"]
   ORIG --> AFTER["Mod::after_process_input()"]
 ```
@@ -96,7 +97,7 @@ flowchart TD
 2. `emblem.tick()` → `flow.tick()` → `deathblow_paper::tick()`（帧驱动功能）。
 3. 方向键/手柄 → `ActionFrame`（边沿一次计算给所有模块）→ `ComboWindow` 统一匹配。
 4. 命中 `Release::Art(uid)` 交招式状态机；命中 `Release::Tool(uid)` 交忍具状态机 `prosthetic.arm_tool`。
-5. 朝向回正、义手忍具 per-frame 副作用、招式排队/抑制/注入。
+5. 伪锁定开关转入 `pseudo_lock`、义手忍具 per-frame 副作用、招式排队/抑制/注入。
 
 ### 3. 伤害：`damage_reaction_detour`
 
@@ -131,7 +132,7 @@ flowchart TD
 | 纸人替伤 | [paper_guard.rs](../src/features/paper_guard.rs) + `inventory.rs` | 伤害钩子 → `prepare_damage` / `finish_damage` | 出度热点 `prepare_damage`（34）；只扣普通纸人 |
 | 心流 | [flow.rs](../src/features/flow.rs) | 同一个 damage hook 推事件 → `Flow::tick` | 完美弹反叠层、超时、架势返还 |
 | 忍杀造纸 | [deathblow_paper.rs](../src/features/deathblow_paper.rs) + `inventory.rs` | `observe_damage`（伤害钩子）→ `tick` 加纸人 | 类型 5 / 伤害阈值识别忍杀 |
-| 朝向回正 | [facing_probe.rs](../src/features/facing_probe.rs) | `CAMERA_UPDATE` hook；`lib.rs::process_input` 里 `facing_probe::tick()` | 写相机 yaw；cfg 四个开关（防御/冲刺/站立/攻击）+ 冷却 |
+| 锁定视角朝向 | [facing_probe.rs](../src/features/facing_probe.rs) + [pseudo_lock.rs](../src/features/facing_probe/pseudo_lock.rs) | `CAMERA_UPDATE` hook；锁目标管理器更新 `0x1409C5FE0` hook | 无真实锁定时伪锁定到镜头前方虚拟目标；锁定视角朝向、冲刺回正、防御回正独立配置 |
 
 ## 共享底层
 

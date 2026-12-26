@@ -441,45 +441,32 @@ fn modify(path: &Path) {
             modification: UnsafeCell::new(modification),
         };
 
-        // Facing realign (docs/朝向回正调研.md). The camera hook is the only way
-        // to reach the camera object, so it is always installed; it just fails
-        // softly (and the pre-turn falls back to the synthetic W) on unknown
-        // builds. `facing_probe.enable` additionally turns on the FACING log.
+        // All three camera options use the captured camera pointer.
         let marker = |name: &str| {
             path.parent()
                 .map(|dir| dir.join(name).is_file())
                 .unwrap_or(false)
         };
         let facing_logging = marker("facing_probe.enable");
-        let facing_hold = marker("facing_hold.enable");
         let facing_dump = marker("facing_dump.enable");
         load_console::print_line("安装朝向钩子…");
-        match features::facing_probe::install(facing_logging, facing_hold) {
+        match features::facing_probe::install(facing_logging) {
             Ok(()) => load_console::print_line(&format!(
-                "  ✔ 朝向钩子已安装（日志={facing_logging}, 持续写入={facing_hold}, 结构转储={facing_dump}）"
+                "  ✔ 相机钩子已安装（日志={facing_logging}, 结构转储={facing_dump}）"
             )),
             Err(error) => {
                 log::error!("facing hook install failed: {error:#}");
-                load_console::print_line(&format!("  ✗ 朝向钩子安装失败，回正退回 3 帧 W: {error:#}"));
+                load_console::print_line(&format!("  ✗ 相机钩子安装失败，朝向功能不可用: {error:#}"));
             }
         }
         let menu_enabled = !marker("disable_guard_menu.enable") && !marker("disable_realign_menu.enable");
-        // Install once, even with an all-off cfg. Input arms these hooks only when requested.
-        if (menu_enabled || realign.action) && !marker("facing_off.enable") {
-            match features::facing_probe::attack_turn::install() {
-                Ok(()) => load_console::print_line("  ✔ 普攻转向只读记录已安装"),
+        // Install once, even with the switch off; input arms the fake lock only when enabled.
+        if !marker("facing_off.enable") {
+            match features::facing_probe::pseudo_lock::install() {
+                Ok(()) => load_console::print_line("  ✔ 锁定视角朝向钩子已安装"),
                 Err(e) => {
-                    log::error!("ATTACK_TURN disabled: {e:#}");
-                    load_console::print_line(&format!("  ✗ 普攻转向记录不可用 {e:#}"));
-                }
-            }
-        }
-        if (menu_enabled || realign.moving || realign.action) && !marker("facing_off.enable") {
-            match features::facing_probe::movement::install() {
-                Ok(()) => load_console::print_line("  ✔ V6 移动与普攻瞄准钩子已安装"),
-                Err(e) => {
-                    log::error!("movement realign disabled: {e:#}");
-                    load_console::print_line(&format!("  ✗ V6 移动与普攻瞄准不可用 {e:#}"));
+                    log::error!("pseudo lock disabled: {e:#}");
+                    load_console::print_line(&format!("  ✗ 锁定视角朝向不可用 {e:#}"));
                 }
             }
         }
@@ -488,13 +475,13 @@ fn modify(path: &Path) {
         }
         features::facing_probe::enable_anim_log(marker("facing_anim.enable"));
         // Diagnostics: leave the facing alone entirely so vanilla behaviour can
-        // be observed (the realign otherwise masks it every single frame).
+        // be observed (the pseudo lock otherwise takes over the lock fields).
         features::facing_probe::disable_realign(marker("facing_off.enable"));
 
         if !marker("facing_off.enable") && menu_enabled {
             if let Err(error) = realign_menu::install(path.clone(), realign) {
                 log::error!("realign-menu: {error:#}");
-                load_console::print_line(&format!("回正朝向菜单不可用，沿用配置文件 {error:#}"));
+                load_console::print_line(&format!("朝向菜单不可用，沿用配置文件 {error:#}"));
             }
         }
 
@@ -566,29 +553,21 @@ fn process_input(input_handler: *mut game::InputHandler, arg: usize) -> usize {
         input_handler.as_mut().expect("input_handler is null")
     };
 
-    features::facing_probe::movement::disarm();
-    features::facing_probe::attack_turn::disarm();
-    // Drop the prior frame's hold before tick can snap a normal attack's starting yaw.
-    if input_handler.action & action::ATTACK != 0 && core::plain_attack_input(input_handler.action) {
-        features::facing_probe::cancel_hold();
-    }
     if GAMEPLAY_LOGIC_ENABLED.load(Ordering::Acquire) && !crate::ui::overlay_open() {
         if let Some(state) = STATE.get() {
             // Safety: the guard prevents concurrent/re-entrant access. The UI and
             // background threads never read or mutate `Mod`.
             if let Some(_guard) = InputAccessGuard::acquire() {
                 let modification = unsafe { &mut *state.modification.get() };
-                modification.sync_realign();
                 features::facing_probe::tick();
                 modification.process_input(input_handler);
             }
         }
     } else if let Some(state) = STATE.get() {
-        // Never leave the experimental synthetic W held while menus/overlays
-        // stop gameplay ticks.
+        // Menus/overlays pause gameplay: stop forcing the pseudo lock.
         if let Some(_guard) = InputAccessGuard::acquire() {
             let modification = unsafe { &mut *state.modification.get() };
-            modification.cancel_pretend_w();
+            modification.pause_facing();
         }
     }
 
@@ -600,15 +579,6 @@ fn process_input(input_handler: *mut game::InputHandler, arg: usize) -> usize {
             unsafe { mem::transmute(game::PROCESS_INPUT) };
         process_input_orig(input_handler, arg)
     };
-
-    // The synthetic W must stay held through the original call on its last
-    // frame, then be released before the next input sample.
-    if let Some(state) = STATE.get() {
-        if let Some(_guard) = InputAccessGuard::acquire() {
-            let modification = unsafe { &mut *state.modification.get() };
-            modification.after_process_input();
-        }
-    }
 
     result
 }

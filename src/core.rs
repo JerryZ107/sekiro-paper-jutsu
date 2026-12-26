@@ -6,7 +6,7 @@ use crate::{
     action::{self, ATTACK, BLOCK, CROUCH, GRAPPLE, INTERACT, JUMP, SPRINT, USE_PROSTHETIC, VANILLA_ART_INPUT},
     bindings,
     config::{Config, Release, StepSide, ToolTail},
-    device::{Gamepad, KeyHoldTracker, install_physical_w_tracker, is_key_down, is_physical_w_down},
+    device::{Gamepad, KeyHoldTracker, is_key_down},
     features::{
         combat_art::{
             ART_INPUT_PAUSE_DURATION, ATTACK_SUPRESSION_DURATION, BLOCK_INJECTION_DURATION, CombatArt, CombatArtState,
@@ -31,29 +31,8 @@ use crate::{
 //
 //----------------------------------------------------------------------------
 
-// MOD behavior
-/// Hold the experimental synthetic W for 3 game ticks.
-const PRETURN_W_FRAMES: u16 = 3;
-/// Ticks the direct yaw write stays armed while the player gives no direction
-/// input. Re-armed every tick, so two ticks keep it on continuously.
-const REALIGN_HOLD_TICKS: u8 = 2;
-/// After any direction input, realign stays cancelled for this many frames
-/// (~0.75 s at 60 fps) so stopping does not snap the character around. Pressing
-/// guard with the guard switch on overrides the cooldown. Overridable through
-/// the cfg (`回正冷却` / `realign cooldown`, in frames).
 const DEFAULT_REALIGN_COOLDOWN: u16 = 45;
-/// Upper bound for the cfg value; 10 s is far beyond anything usable.
 const MAX_REALIGN_COOLDOWN: u16 = 600;
-/// Block frames to inject when starting a combo-fired combat art.
-/// Extra settle frames after swapping combat-art slot before mod injects B+A.
-/// After tool lock expires, wait ~1.4s before returning to bare-`t` default.
-/// Window for first key → q/t; default ~0.3s @60fps, overridable via cfg.
-
-//----------------------------------------------------------------------------
-//
-//  Actual content of the mod
-//
-//----------------------------------------------------------------------------
 
 pub struct Mod {
     cfg_path: PathBuf,
@@ -68,18 +47,8 @@ pub struct Mod {
     combat_art: CombatArtState,
     sidestep_suppressed: u64,
     disable_block: bool,
-    /// Four opt-in switches. All may change while the game is running.
     realign: RealignCfg,
-    /// Frames left before the realign is allowed again after a direction input.
     realign_cooldown: u16,
-    attack_turn: crate::features::facing_probe::attack_turn::Window,
-    step_input: StepInput,
-    /// Synthetic W owned by the pre-turn experiment. While `remaining` is
-    /// nonzero, combo direction detection ignores this W.
-    pretend_w_down: bool,
-    pretend_w_remaining: u16,
-    pretend_w_release_after_frame: bool,
-    pretend_w_mask_after: u8,
     action_frame: ActionFrame,
     direction: DirectionBuffer,
     /// Crouch is a pulse action on some binds; learn the physical key so the
@@ -98,26 +67,6 @@ impl Mod {
         self.realign
     }
 
-    pub fn sync_realign(&mut self) {
-        let Some(next) = crate::realign_menu::current(self.realign) else { return };
-        if next == self.realign {
-            return;
-        }
-        // Drop requests from the previous frame before facing_probe::tick.
-        crate::features::facing_probe::cancel_hold();
-        if self.realign.guard && !next.guard {
-            self.release_pretend_w();
-        }
-        if next.moving != self.realign.moving {
-            // Do not turn an already-held sprint into a fresh dodge press.
-            self.step_input.advance(false, false);
-        }
-        if next.action != self.realign.action {
-            self.attack_turn = Default::default();
-        }
-        self.realign = next;
-    }
-
     pub fn new(path: impl AsRef<Path>) -> anyhow::Result<Mod> {
         let cfg_path = path.as_ref().to_path_buf();
         let no_gamepad = cfg_path
@@ -133,7 +82,6 @@ impl Mod {
         paper_guard::init_from_text(&cfg_text);
         deathblow_paper::init_from_text(&cfg_text);
         let combat_art = CombatArtState::new(config.pair_window(), config.stage_window(), config.tail_window());
-        install_physical_w_tracker();
         let mut modification = Mod {
             cfg_path: cfg_path.clone(),
             config,
@@ -158,12 +106,6 @@ impl Mod {
             disable_block: false,
             realign: realign_cfg_from_text(&cfg_text),
             realign_cooldown: 0,
-            attack_turn: Default::default(),
-            step_input: StepInput::default(),
-            pretend_w_down: false,
-            pretend_w_remaining: 0,
-            pretend_w_release_after_frame: false,
-            pretend_w_mask_after: 0,
         };
         modification.refresh_combo_masks();
         Ok(modification)
@@ -228,85 +170,19 @@ impl Mod {
         self.prosthetic.return_default_left = 0;
         self.prosthetic.tool_lock_left = 0;
         self.prosthetic.tools_inited = false;
-        self.pretend_w_release_after_frame = false;
-        self.pretend_w_mask_after = 0;
     }
 
-    /// Cancel the synthetic W when gameplay processing is paused (menu/overlay)
-    /// so a held key cannot leak into the next gameplay frame.
-    pub fn cancel_pretend_w(&mut self) {
-        self.attack_turn = Default::default();
-        self.step_input = StepInput::default();
-        self.release_pretend_w();
-    }
-
-    fn press_pretend_w(&mut self) {
-        if self.pretend_w_down {
-            return;
-        }
-        unsafe {
-            keybd_event(VK_W.0 as u8, 0x11, KEYBD_EVENT_FLAGS(0), 0);
-        }
-        self.pretend_w_down = true;
-        self.pretend_w_release_after_frame = false;
-        self.pretend_w_mask_after = 0;
-        log::warn!("PRETURN W down");
-    }
-
-    fn release_pretend_w(&mut self) {
-        if self.pretend_w_down {
-            unsafe {
-                keybd_event(VK_W.0 as u8, 0x11, KEYEVENTF_KEYUP, 0);
-            }
-            self.pretend_w_down = false;
-            self.pretend_w_mask_after = 2;
-            log::debug!("PRETURN W up");
-        }
-        self.pretend_w_remaining = 0;
-        self.pretend_w_release_after_frame = false;
-    }
-
-    /// Called after the game's original process_input. Releases W only after
-    /// the third original tick has consumed it.
-    pub fn after_process_input(&mut self) {
-        if self.pretend_w_release_after_frame {
-            self.release_pretend_w();
-        }
-    }
-
-    /// Advance the single W pulse. Returns true while the synthetic W must be
-    /// hidden from combo direction detection, including a short post-release guard.
-    fn step_pretend_w(&mut self) -> bool {
-        if !self.pretend_w_down {
-            if self.pretend_w_mask_after > 0 {
-                self.pretend_w_mask_after -= 1;
-                return true;
-            }
-            return false;
-        }
-        if self.pretend_w_remaining > 1 {
-            self.pretend_w_remaining -= 1;
-            if self.pretend_w_remaining == 1 {
-                self.pretend_w_release_after_frame = true;
-            }
-        } else {
-            self.pretend_w_release_after_frame = true;
-        }
-        true
-    }
-
-    /// Start a 3-frame W pulse, but only when the player is not already giving
-    /// a movement direction. The action bits are untouched.
-    fn inject_pretend_w(&mut self, w_down: bool, stick_active: bool, reason: &str) {
-        if self.pretend_w_down || w_down || stick_active {
-            return;
-        }
-        self.press_pretend_w();
-        self.pretend_w_remaining = PRETURN_W_FRAMES;
-        log::warn!("PRETURN start reason={reason} frames={}", PRETURN_W_FRAMES);
+    /// Gameplay processing is paused (menu/overlay): stop forcing the pseudo
+    /// lock so the next gameplay frame re-arms it from the current switch.
+    pub fn pause_facing(&mut self) {
+        crate::features::facing_probe::pseudo_lock::set_enabled(false);
     }
 
     pub fn process_input(&mut self, input_handler: &mut game::InputHandler) {
+        if let Some(next) = crate::realign_menu::current(self.realign) {
+            self.realign = next;
+        }
+        crate::features::facing_probe::pseudo_lock::set_enabled(self.realign.camera_lock);
         if bindings::take_reload_request() {
             match bindings::load_effective_config(&self.cfg_path) {
                 Ok(config) => {
@@ -328,13 +204,9 @@ impl Mod {
         self.flow.tick();
         deathblow_paper::tick();
 
-        /***** pre-turn experiment: 3-frame W pulse *****/
-        let injected_w_active = self.step_pretend_w();
-
+        let original_action = input_handler.action;
         /***** keystates *****/
-        let polled_w = is_key_down(VK_W);
-        let hook_w = is_physical_w_down();
-        let w_down = forward_down(polled_w, hook_w, injected_w_active);
+        let w_down = is_key_down(VK_W);
         let a_down = is_key_down(VK_A);
         let s_down = is_key_down(VK_S);
         let d_down = is_key_down(VK_D);
@@ -377,7 +249,7 @@ impl Mod {
             crouch_held,
         );
         if self.action_frame.pressed(ArtToken::Up) {
-            log::debug!("COMBO_UP polled_w={polled_w} hook_w={hook_w} preturn_mask={injected_w_active}");
+            log::debug!("COMBO_UP w={w_down}");
         }
 
         /***** parse the action bitflags from the shared frame *****/
@@ -391,13 +263,6 @@ impl Mod {
         let attacked_just_now = self.action_frame.pressed(ArtToken::Attack);
         let blocked_just_now = self.action_frame.pressed(ArtToken::Block);
         let used_tool_just_now = self.action_frame.use_prosthetic_pressed();
-
-        // Guard presses keep the old synthetic-W fallback alive for the case
-        // where the camera hook could not be installed.
-        let mut preturn_reason: Option<&'static str> = None;
-        if blocked_just_now && self.realign.guard {
-            preturn_reason = Some("block_press");
-        }
 
         /***** prosthetic: init and per-frame side effects only *****/
         if !self.prosthetic.tools_inited {
@@ -757,101 +622,29 @@ impl Mod {
             _ => {}
         }
 
-        // Do this last: the game's own process_input call happens after this
-        // function returns, while our combo direction pass above already used
-        // the real (uninjected) W state.
-        let stick_active = stick.is_some_and(|(x, y)| x.abs() > 0.15 || y.abs() > 0.15);
-        let moving = w_down || a_down || s_down || d_down || stick_active;
-        // A direction input cancels the realign and arms a 1 s cooldown, so
-        // stopping does not immediately snap the character to the camera. The
-        // cooldown is bypassed only by guarding while the guard switch is on.
-        if moving {
-            self.realign_cooldown = self.realign.cooldown;
-        } else if self.realign_cooldown > 0 {
-            self.realign_cooldown -= 1;
+        if crate::features::facing_probe::pseudo_lock::virtual_active() {
+            input_handler.action = mark_virtual_action(input_handler.action);
         }
-        let sprinting = self.action_frame.held(ArtToken::Sprint);
-        // The shared sprint key stays down across the step transition. Keep
-        // aim through startup, then yield to sustained sprint.
-        let stepping = self.step_input.press(sprinting, dodging);
-        let busy = blocking || attacking || using_tool || jumping
-            || sidestep.is_some() || combo_owns_sprint
-            || crouch_held || self.action_frame.held(ArtToken::Grapple)
-            || self.action_frame.held(ArtToken::Interact);
-        let keys = [w_down, d_down, s_down, a_down];
-        let keyboard = self.step_input.keyboard(keys);
-        let (x, y) = if stick_active { stick.unwrap_or_default() } else { keyboard };
-        let direction = (w_down != s_down) || (a_down != d_down) || stick_active
-            || (stepping && (x != 0. || y != 0.));
-        self.step_input.advance(self.realign.moving && direction && !busy, stepping);
-        if self.realign.moving && direction {
-            let active = crate::features::facing_probe::movement::input(
-                movement_wanted(self.realign, direction, busy || (sprinting && self.step_input.aim_ticks == 0)),
-                self.action_frame.held_mask(),
-                stepping,
-            );
-            if !active {
-                self.step_input.advance(false, false);
-            } else if self.step_input.hint_ticks > 0 {
-                let hint = ground_step_hint(input_handler.action, x, y);
-                input_handler.action |= hint;
-                if stepping {
-                    log::info!("GROUND_STEP direction=({x:.2},{y:.2}) hint={hint:#x}");
-                }
-            }
-        }
-        let wanted = realign_wanted(
-            self.realign,
+
+        // Require both the physical action and its surviving game bit. Combo
+        // suppression and injected combat-art blocks must not trigger a turn.
+        let moving = w_down || a_down || s_down || d_down
+            || stick.is_some_and(|(x, y)| x.abs() > 0.15 || y.abs() > 0.15);
+        if self.realign.should_turn(
+            &mut self.realign_cooldown,
             moving,
-            blocking,
-            attacking || using_tool,
-            sprinting,
-            self.realign_cooldown,
-        );
-        let plain = self.realign.action && !blocking && !using_tool
-            && !jumping && !sprinting && !dodging && !crouch_held && sidestep.is_none()
-            && !combo_owns_sprint && self.combat_art.hold_for_attack.is_none()
-            && plain_attack_input(input_handler.action);
-        let disabled = crate::features::facing_probe::realign_disabled();
-        let start = attack_turn_requested(wanted, attacked_just_now, input_handler.action);
-        let forward = w_down && !a_down && !s_down && !d_down && !stick_active;
-        let aiming = self.attack_turn.update(
-            plain && !disabled && (forward || (!moving && !direction))
-                && (!attacked_just_now || input_handler.action & ATTACK != 0),
-            attacked_just_now, start, forward, attacking,
-        );
-        if disabled {
-            // `facing_off.enable`: hands off the facing completely, including the
-            // synthetic-W fallback, so vanilla behaviour can be observed.
-            crate::features::facing_probe::cancel_hold();
-        } else if aiming || (plain && attacking) {
-            // Keep the entire press free of yaw writes, even if the attack
-            // was suppressed, aim was unavailable or the cooldown just expired.
-            crate::features::facing_probe::cancel_hold();
-        } else if crate::features::facing_probe::can_realign() {
-            if wanted {
-                // The native-turn experiments (manipulator move-vector
-                // injection, BehaviorTurn forced turn, direct TimeAct request)
-                // never reproduced the vanilla turn animation; see
-                // `docs/转身动画接口调研.md` §7–§8. The realign is the direct
-                // yaw write: correct facing, no turn animation.
-                crate::features::facing_probe::hold_for(REALIGN_HOLD_TICKS);
-            } else {
-                crate::features::facing_probe::cancel_hold();
-            }
-        } else if let Some(reason) = preturn_reason {
-            // Camera pointer not captured yet (first seconds, or an unsupported
-            // build): keep the old synthetic-W behaviour.
-            self.inject_pretend_w(w_down, stick_active, reason);
+            original_action,
+            input_handler.action,
+        ) {
+            crate::features::facing_probe::turn_if_unlocked();
         }
     }
 }
 
-/// Poll W just like A/S/D. The hook can miss a press or release, so only
-/// trust it while our own pre-turn pulse (including its release guard)
-/// makes the polled state ambiguous.
-fn forward_down(polled: bool, physical_hook: bool, injected_w_active: bool) -> bool {
-    if injected_w_active { physical_hook } else { polled }
+// The HKS reads this continuously so buffered requests see the current lock
+// mode even after the jump/dodge button has been released.
+fn mark_virtual_action(action: u64) -> u64 {
+    if action & (7 << 22) == 0 { action | (1 << 23) } else { action }
 }
 
 // The input handler measures duration for all 33 action channels. The player
@@ -980,13 +773,11 @@ where
 /// Which situations realign the facing to the camera's forward direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RealignCfg {
-    pub moving: bool,
+    pub camera_lock: bool,
     /// Blocking / deflecting.
     pub guard: bool,
     /// Sprint key held without a direction.
     pub sprint: bool,
-    /// Attacking, casting a combat art or using a prosthetic.
-    pub action: bool,
     /// Frames the realign stays cancelled after a direction input.
     pub cooldown: u16,
 }
@@ -995,9 +786,8 @@ impl Default for RealignCfg {
     fn default() -> Self {
         Self {
             guard: false,
-            moving: false,
+            camera_lock: false,
             sprint: false,
-            action: false,
             cooldown: DEFAULT_REALIGN_COOLDOWN,
         }
     }
@@ -1031,119 +821,18 @@ fn parse_cfg_u16(raw: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-#[derive(Default)]
-struct StepInput {
-    down: bool,
-    keys: [bool; 4],
-    newest: Option<usize>,
-    aim_ticks: u8,
-    hint_ticks: u8,
-}
-
-impl StepInput {
-    // A single tap may set both bits on different frames.
-    fn press(&mut self, sprint: bool, dodge: bool) -> bool {
-        let was_down = self.down;
-        self.down = sprint || dodge;
-        self.down && !was_down
-    }
-
-    fn advance(&mut self, allowed: bool, pressed: bool) {
-        (self.aim_ticks, self.hint_ticks) = if !allowed {
-            (0, 0)
-        } else if pressed {
-            // Keep virtual aim through startup. Only signal the selector for
-            // the initial input and two following input samples.
-            (12, 3)
-        } else {
-            (self.aim_ticks.saturating_sub(1), self.hint_ticks.saturating_sub(1))
-        };
-    }
-
-    // Only step selection needs rollover priority. Walking and combo inputs
-    // continue to use the original keyboard and analog values.
-    fn keyboard(&mut self, keys: [bool; 4]) -> (f32, f32) {
-        let mut fresh = (0..4).filter(|&i| keys[i] && !self.keys[i]);
-        if let Some(i) = fresh.next() {
-            self.newest = fresh.next().is_none().then_some(i);
-        } else {
-            self.newest = self.newest.filter(|&i| keys[i]);
-        }
-        self.keys = keys;
-        if let Some(i) = self.newest {
-            return [(0., 1.), (1., 0.), (0., -1.), (-1., 0.)][i];
-        }
-        let [w, d, s, a] = keys.map(i8::from);
-        ((d - a) as f32, (w - s) as f32)
-    }
-}
-
-// Channels 23/24 without 22 carry direction only. Never generate a dodge
-// request or combine with the Ashina trigger (22 + 23/24).
-fn ground_step_hint(action: u64, x: f32, y: f32) -> u64 {
-    const LEFT: u64 = 1 << 23;
-    const RIGHT: u64 = 1 << 24;
-    if action & ((1 << 22) | LEFT | RIGHT) != 0 || (x == 0. && y == 0.) {
-        return 0;
-    }
-    if y < 0. && -y >= x.abs() {
-        LEFT | RIGHT
-    } else if x.abs() >= y.abs() {
-        if x < 0. { LEFT } else { RIGHT }
-    } else {
-        0
-    }
-}
-
-fn movement_wanted(cfg: RealignCfg, direction: bool, busy: bool) -> bool {
-    cfg.moving && direction && !busy
-}
-
-// Check for competing actions separately because combo handling may strip ATTACK.
-pub(crate) fn plain_attack_input(bits: u64) -> bool {
-    bits & (BLOCK | USE_PROSTHETIC | JUMP | SPRINT | action::DODGE | CROUCH | GRAPPLE | INTERACT) == 0
-}
-
-fn attack_turn_requested(wanted: bool, pressed: bool, final_action: u64) -> bool {
-    wanted && pressed && final_action & ATTACK != 0
-}
-
-/// Decide whether this tick should keep the facing on the camera.
-///
-/// Priority: a direction input always wins; guarding is governed only by the
-/// guard switch and bypasses the post-movement cooldown; every other situation
-/// is blocked while the cooldown runs.
-fn realign_wanted(cfg: RealignCfg, moving: bool, blocking: bool, action: bool, sprinting: bool, cooldown: u16) -> bool {
-    if moving {
-        return false;
-    }
-    if blocking {
-        return cfg.guard;
-    }
-    if cooldown > 0 {
-        return false;
-    }
-    if action {
-        return cfg.action;
-    }
-    if sprinting {
-        return cfg.sprint;
-    }
-    false
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RealignSwitch {
-    Guard, Movement, Sprint, Attack,
+    CameraLock, Guard, Sprint,
 }
 
 impl RealignSwitch {
     pub(crate) fn parse(key: &str) -> Option<Self> {
         Some(match key {
             "防御回正" | "防御回正朝向" | "防御朝向回正" | "deflect realign" | "deflect realign enabled" | "pre-turn w" => Self::Guard,
-            "移动回正" | "移动回正朝向" | "movement realign" => Self::Movement,
+            "锁定视角朝向" | "视角锁定朝向" | "镜头朝向锁定" | "lock camera facing"
+            | "lock camera facing enabled" | "camera lock" | "pseudo lock" => Self::CameraLock,
             "冲刺回正" | "冲刺回正朝向" | "sprint realign" | "sprint realign enabled" => Self::Sprint,
-            "攻击回正" | "攻击回正朝向" | "action realign" | "attack realign" => Self::Attack,
             _ => return None,
         })
     }
@@ -1151,10 +840,27 @@ impl RealignSwitch {
     pub(crate) fn field(self, cfg: &mut RealignCfg) -> &mut bool {
         match self {
             Self::Guard => &mut cfg.guard,
-            Self::Movement => &mut cfg.moving,
+            Self::CameraLock => &mut cfg.camera_lock,
             Self::Sprint => &mut cfg.sprint,
-            Self::Attack => &mut cfg.action,
         }
+    }
+}
+
+impl RealignCfg {
+    fn should_turn(self, cooldown: &mut u16, moving: bool, original: u64, effective: u64) -> bool {
+        if moving {
+            *cooldown = self.cooldown;
+            return false;
+        }
+        *cooldown = cooldown.saturating_sub(1);
+        if (original | effective) & (ATTACK | USE_PROSTHETIC) != 0 {
+            return false;
+        }
+        let held = original & effective;
+        if held & BLOCK != 0 {
+            return self.guard;
+        }
+        self.sprint && held & SPRINT != 0 && *cooldown == 0
     }
 }
 
@@ -1164,7 +870,7 @@ pub(crate) fn split_cfg_key_value(line: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_cfg_bool(raw: &str) -> bool {
-    let value = raw.trim().to_ascii_lowercase();
+    let value = raw.split(['#', ';']).next().unwrap_or_default().trim().to_ascii_lowercase();
     matches!(value.as_str(), "1" | "开" | "on" | "true" | "yes" | "是") || value.starts_with('开')
 }
 
@@ -1185,15 +891,13 @@ mod availability_tests {
     }
 
     #[test]
-    fn forward_combo_survives_missed_hook_events() {
+    fn forward_combo_survives_repeated_polled_w() {
         use crate::{frame::Frames, input::ComboWindow};
         let mut combo = ComboWindow::new(Frames::standard(6), Frames::standard(18), Frames::standard(60));
         let mut directions = DirectionBuffer::new();
-        // Repeat W + block with the hook stuck up, then stuck down.
-        // Each repeat needs a fresh press edge and a held W on the next frame.
-        for hook in [false, false, true, true] {
-            for (polled, block) in [(true, false), (true, true), (false, false)] {
-                let w = forward_down(polled, hook, false);
+        // Repeat W + block. Each repeat needs a fresh press edge and a held W.
+        for _ in 0..2 {
+            for (w, block) in [(true, false), (true, true), (false, false)] {
                 let (up, right, down, left) = directions.update(None, w, false, false, false);
                 combo.tick(up, right, down, left, block, false, false, false, false, false, false);
                 assert_eq!(
@@ -1202,14 +906,6 @@ mod availability_tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn preturn_filters_only_the_synthetic_forward_press() {
-        assert!(!forward_down(true, false, true));
-        assert!(forward_down(true, true, true));
-        assert!(forward_down(false, true, true));
-        assert!(!forward_down(false, true, false));
     }
 
     #[test]
@@ -1370,129 +1066,47 @@ mod availability_tests {
     }
 
     #[test]
-    fn realign_switches_default_off_and_support_both_languages() {
-        for text in ["", include_str!("../res/battle_instinct.cfg"), include_str!("../res/battle_instinct_zh.cfg")] {
-            let cfg = realign_cfg_from_text(text);
-            assert!(!cfg.moving && !cfg.guard && !cfg.sprint && !cfg.action);
-            assert_eq!(cfg.cooldown, DEFAULT_REALIGN_COOLDOWN);
-        }
-        for text in [
-            "移动回正: 开\n防御回正: 开\n冲刺回正: 开\n攻击回正: 开",
-            "movement realign: on\ndeflect realign: on\nsprint realign: on\naction realign: on",
-        ] {
-            let cfg = realign_cfg_from_text(text);
-            assert!(cfg.moving && cfg.guard && cfg.sprint && cfg.action);
-        }
-
-        let cfg = realign_cfg_from_text("deflect realign: off\n冲刺回正: 关");
-        assert!(!cfg.guard, "deflect realign: off must disable the guard realign");
-        assert!(!cfg.sprint, "冲刺回正: 关 must disable the sprint realign");
-        assert!(!cfg.action, "untouched switches keep their default");
-
-        // Cooldown is a frame count, with an optional unit word.
-        assert_eq!(realign_cfg_from_text("").cooldown, DEFAULT_REALIGN_COOLDOWN);
-        assert_eq!(realign_cfg_from_text("回正冷却: 30").cooldown, 30);
-        assert_eq!(realign_cfg_from_text("回正冷却：30帧").cooldown, 30);
-        assert_eq!(realign_cfg_from_text("realign cooldown: 12").cooldown, 12);
-        assert_eq!(
-            realign_cfg_from_text("realign cooldown: abc").cooldown,
-            DEFAULT_REALIGN_COOLDOWN
-        );
-        assert_eq!(realign_cfg_from_text("回正冷却: 9999").cooldown, MAX_REALIGN_COOLDOWN);
-    }
-
-    #[test]
-    fn rapid_steps_follow_the_last_pressed_key() {
-        let mut step = StepInput::default();
-        assert_eq!(step.keyboard([false,false,false,true]), (-1.,0.));
-        assert_eq!(step.keyboard([false,true,false,true]), (1.,0.));
-        assert_eq!(step.keyboard([false,true,false,true]), (1.,0.));
-        assert_eq!(step.keyboard([false,true,true,false]), (0.,-1.));
-        assert_eq!(step.keyboard([true,false,true,false]), (0.,1.));
-        assert_eq!(step.keyboard([false,false,false,false]), (0.,0.));
-    }
-
-    #[test]
-    fn step_press_and_hint_do_not_repeat_on_sprint_hold() {
-        let mut step = StepInput::default();
-        assert!(step.press(true, false));
-        step.advance(true, true);
-        assert!(!step.press(true, true));
-        for _ in 0..3 {
-            assert!(!step.press(true, false));
-            step.advance(true, false);
-        }
-        assert_eq!((step.aim_ticks, step.hint_ticks), (9, 0));
-        assert!(!step.press(false, false));
-        assert!(step.press(false, true));
-        step.advance(true, true);
-        assert_eq!((step.aim_ticks, step.hint_ticks), (12, 3));
-        step.advance(false, false);
-        assert_eq!((step.aim_ticks, step.hint_ticks), (0, 0));
-    }
-
-    #[test]
-    fn ground_steps_keep_native_dodge_and_never_request_ashina() {
-        for (x, y, expected) in [(-1.,0.,1), (1.,0.,2), (0.,-1.,3), (0.,1.,0), (0.,0.,0), (-0.8,0.2,1)] {
-            assert_eq!(ground_step_hint(SPRINT, x, y), expected << 23);
-            assert_eq!(ground_step_hint(1 << 22, x, y), 0);
+    fn virtual_marker_does_not_change_ashina_or_action_bits() {
+        for input in [0, JUMP, SPRINT, DODGE, ATTACK] {
+            assert_eq!(mark_virtual_action(input), input | (1 << 23));
+            for mask in 1..8 {
+                let occupied = input | (mask << 22);
+                assert_eq!(mark_virtual_action(occupied), occupied);
+            }
         }
     }
 
     #[test]
-    fn movement_is_opt_in_and_yields_to_actions() {
-        assert!(!movement_wanted(realign_cfg_from_text(include_str!("../res/battle_instinct_zh.cfg")), true, false));
-        let cfg = realign_cfg_from_text("移动回正：开");
-        assert!(movement_wanted(cfg, true, false));
-        assert!(!movement_wanted(cfg, false, false));
-        assert!(!movement_wanted(cfg, true, true));
-        assert!(!movement_wanted(realign_cfg_from_text("移动回正: 关"), true, false));
-    }
-
-    #[test]
-    fn attack_turn_requires_an_accepted_edge_and_no_direction_or_cooldown() {
-        assert!(plain_attack_input(ATTACK));
-        for other in [BLOCK, USE_PROSTHETIC, JUMP, SPRINT, action::DODGE, CROUCH, GRAPPLE, INTERACT] {
-            assert!(!plain_attack_input(ATTACK | other));
+    fn facing_switches_are_independent() {
+        for text in ["", include_str!("../res/battle_instinct.cfg"), include_str!("../res/battle_instinct_zh.cfg"),
+                     "移动回正朝向: 开\n攻击回正朝向: 开\nmovement realign: on\naction realign: on"] {
+            assert_eq!(realign_cfg_from_text(text), RealignCfg::default());
         }
-        let cfg = realign_cfg_from_text("移动回正: 关\n攻击回正: 开");
-        let allowed = |moving, cooldown| realign_wanted(cfg, moving, false, true, false, cooldown);
-        assert!(attack_turn_requested(allowed(false, 0), true, ATTACK));
-        assert!(!attack_turn_requested(allowed(true, 0), true, ATTACK));
-        assert!(!attack_turn_requested(allowed(false, 1), true, ATTACK));
-        assert!(!attack_turn_requested(allowed(false, 0), false, ATTACK));
-        assert!(!attack_turn_requested(allowed(false, 0), true, 0));
+        for mask in 0..8 {
+            let cfg = RealignCfg { camera_lock: mask & 1 != 0, guard: mask & 2 != 0,
+                                   sprint: mask & 4 != 0, ..Default::default() };
+            let text = format!("lock camera facing: {} # note\ndeflect realign: {}\nsprint realign: {}",
+                               cfg.camera_lock, cfg.guard, cfg.sprint);
+            assert_eq!(realign_cfg_from_text(&text), cfg);
+            assert_eq!(cfg.should_turn(&mut 0, false, BLOCK, BLOCK), cfg.guard);
+            assert_eq!(cfg.should_turn(&mut 0, false, SPRINT, SPRINT), cfg.sprint);
+            assert!(!cfg.should_turn(&mut 0, false, 0, 0));
+            assert!(!cfg.should_turn(&mut 0, false, 0, BLOCK));
+            assert!(!cfg.should_turn(&mut 0, false, SPRINT, 0));
+            assert!(!cfg.should_turn(&mut 0, false, SPRINT | USE_PROSTHETIC, SPRINT));
+            assert!(!cfg.should_turn(&mut 0, true, BLOCK | SPRINT, BLOCK | SPRINT));
+            assert!(!cfg.should_turn(&mut 0, false, BLOCK | SPRINT, BLOCK | SPRINT | ATTACK));
+        }
     }
 
     #[test]
-    fn realign_gating_follows_move_cooldown_and_guard() {
-        // The gating tests need every switch on, independent of the defaults.
-        let all = RealignCfg {
-            guard: true,
-            sprint: true,
-            action: true,
-            ..RealignCfg::default()
-        };
-        // Walking always cancels, whatever the switches say.
-        assert!(!realign_wanted(all, true, true, true, true, 0));
-        // Without an action, even an expired cooldown must never turn the player.
-        assert!(!realign_wanted(all, false, false, false, false, 60));
-        assert!(!realign_wanted(all, false, false, false, false, 1));
-        assert!(!realign_wanted(all, false, false, false, false, 0));
-        // Guard bypasses the cooldown, but only when the guard switch is on.
-        assert!(realign_wanted(all, false, true, false, false, 60));
-        let no_guard = RealignCfg { guard: false, ..all };
-        assert!(!realign_wanted(no_guard, false, true, false, false, 60));
-        assert!(!realign_wanted(no_guard, false, true, false, false, 0));
-        // The other switches still gate their own situations after the cooldown.
-        let guard_only = RealignCfg {
-            guard: true,
-            sprint: false,
-            action: false,
-            ..all
-        };
-        assert!(!realign_wanted(guard_only, false, false, true, false, 0));
-        assert!(!realign_wanted(guard_only, false, false, false, true, 0));
-        assert!(!realign_wanted(guard_only, false, false, false, false, 0));
+    fn movement_delays_sprint_but_not_guard() {
+        let cfg = realign_cfg_from_text("防御回正朝向: 开\n冲刺回正朝向: 开\n回正冷却: 3帧");
+        assert!(!cfg.camera_lock);
+        let mut left = 0;
+        assert!(!cfg.should_turn(&mut left, true, SPRINT, SPRINT));
+        assert!(cfg.should_turn(&mut left, false, BLOCK, BLOCK));
+        assert!(!cfg.should_turn(&mut left, false, SPRINT, SPRINT));
+        assert!(cfg.should_turn(&mut left, false, SPRINT, SPRINT));
     }
 }

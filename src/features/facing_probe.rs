@@ -1,37 +1,28 @@
-//! Facing realign: the camera hook, the yaw writer, and read-only diagnostics.
+//! Camera hook and facing diagnostics.
 //!
-//! The research trail lives in `docs/朝向回正调研.md` and
-//! `docs/转身动画接口调研.md`. Everything that only served an abandoned
-//! experiment (manipulator move-vector injection, `BehaviorTurn` forced turn,
-//! `SprjChrTimeActModule::RequestTimeAct`) has been removed; the conclusions are
-//! kept in those documents.
-//!
-//! ## Why the camera needs a hook
-//!
-//! The realign target is "where the camera looks", and Sekiro keeps no stable
-//! global pointer to the camera object. [`game::CAMERA_UPDATE`] receives it as
+//! The research trail lives in `docs/朝向回正调研.md`. Sekiro keeps no stable
+//! global pointer to the camera object; [`game::CAMERA_UPDATE`] receives it as
 //! its first argument every tick, so the probe hooks that function and caches
-//! the pointer. Everything else is read only.
+//! the pointer. [`pseudo_lock`] reads the camera yaw to build its virtual lock
+//! target. Guard and sprint can also turn an unlocked player directly.
 //!
 //! ## Markers
 //!
 //! | marker | effect |
 //! |---|---|
 //! | `facing_probe.enable` | log one `FACING` line every [`LOG_EVERY_TICKS`] ticks |
-//! | `facing_hold.enable` | force the camera-forward facing every tick and report engine write-backs |
 //! | `facing_dump.enable` | one-shot structural dump (module bag, ChrCtrl vtable) |
 //! | `facing_anim.enable` | log the live animation id whenever it changes |
 //! | `facing_off.enable` | leave the facing completely alone (observe vanilla behaviour) |
 
-pub mod attack_turn;
-pub mod movement;
+pub mod pseudo_lock;
 
 use std::{
     ffi::c_void,
     mem,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -47,16 +38,12 @@ static CAMERA_HOOK_ORIG: OnceLock<CameraUpdateFn> = OnceLock::new();
 static CAMERA: AtomicUsize = AtomicUsize::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
-static HOLD_ENABLED: AtomicBool = AtomicBool::new(false);
 static DUMP_PENDING: AtomicBool = AtomicBool::new(false);
 static ANIM_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Combined key of the watched animation ids, so [`anim_log_line`] only emits a
 /// line when something actually changed.
 static ANIM_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
-static REALIGN_HOLD: AtomicU8 = AtomicU8::new(0);
 static TICKS: AtomicU32 = AtomicU32::new(0);
-static LAST_WRITTEN: AtomicU32 = AtomicU32::new(0);
-static HOLD_TICKS: AtomicU32 = AtomicU32::new(0);
 /// `facing_off.enable`: leave the facing alone so vanilla behaviour is visible.
 static REALIGN_DISABLED: AtomicBool = AtomicBool::new(false);
 
@@ -65,9 +52,9 @@ static REALIGN_DISABLED: AtomicBool = AtomicBool::new(false);
 const LOG_EVERY_TICKS: u32 = 15;
 
 /// Install the camera hook. `logging` only controls the calibration log; the
-/// hook itself is what makes the facing realign possible, so it is always
+/// hook itself is what makes the pseudo lock possible, so it is always
 /// installed (the prologue check still guards against unsupported builds).
-pub fn install(logging: bool, hold: bool) -> Result<()> {
+pub fn install(logging: bool) -> Result<()> {
     let target = game::CAMERA_UPDATE;
     if !crate::hook_target_ready(target, &game::CAMERA_UPDATE_PREFIX) {
         return Err(anyhow!(
@@ -88,21 +75,12 @@ pub fn install(logging: bool, hold: bool) -> Result<()> {
 
     ENABLED.store(true, Ordering::Release);
     LOG_ENABLED.store(logging, Ordering::Release);
-    HOLD_ENABLED.store(hold, Ordering::Release);
-    log::warn!(
-        "facing: camera update hook installed (target={target:#x}, logging={logging}, hold={hold})"
-    );
+    log::warn!("facing: camera update hook installed (target={target:#x}, logging={logging})");
     Ok(())
 }
 
-/// True once the camera pointer has been captured: from then on the facing can
-/// be written directly instead of synthesising a W press.
-pub fn can_realign() -> bool {
-    ENABLED.load(Ordering::Acquire) && CAMERA.load(Ordering::Acquire) != 0
-}
-
-/// Turn every facing write off, including the synthetic-W fallback
-/// (`facing_off.enable`).
+/// Turn the pseudo lock off (`facing_off.enable`): the mod will not touch the
+/// facing or the lock fields.
 pub fn disable_realign(disabled: bool) {
     REALIGN_DISABLED.store(disabled, Ordering::Release);
     if disabled {
@@ -126,22 +104,6 @@ pub fn enable_anim_log(enabled: bool) {
     ANIM_LOG_ENABLED.store(enabled, Ordering::Release);
 }
 
-/// Keep the forced facing alive for at least `ticks` more ticks, and write it
-/// right away so the action's first frame is already aligned.
-pub fn hold_for(ticks: u8) {
-    let current = REALIGN_HOLD.load(Ordering::Acquire);
-    if current < ticks {
-        REALIGN_HOLD.store(ticks, Ordering::Release);
-    }
-    write_facing("hold");
-}
-
-/// Stop forcing the facing (used as soon as the player starts walking: forcing
-/// the yaw during free movement redirects the movement itself).
-pub fn cancel_hold() {
-    REALIGN_HOLD.store(0, Ordering::Release);
-}
-
 unsafe extern "system" fn camera_detour(camera: usize, arg1: f32, arg2: usize, arg3: usize) -> usize {
     if camera != 0 {
         CAMERA.store(camera, Ordering::Release);
@@ -158,11 +120,6 @@ unsafe extern "system" fn camera_detour(camera: usize, arg1: f32, arg2: usize, a
 pub fn tick() {
     if !ENABLED.load(Ordering::Acquire) {
         return;
-    }
-    if REALIGN_HOLD.load(Ordering::Acquire) > 0 {
-        realign_step();
-    } else if HOLD_ENABLED.load(Ordering::Acquire) {
-        hold_step();
     }
     if ANIM_LOG_ENABLED.load(Ordering::Acquire) {
         // Every tick: a tap-turn animation lasts a few dozen frames and must
@@ -212,25 +169,24 @@ pub fn tick() {
     );
 }
 
-fn realign_step() {
-    write_facing("tick");
-    let current = REALIGN_HOLD.load(Ordering::Acquire);
-    if current > 0 {
-        REALIGN_HOLD.store(current - 1, Ordering::Release);
-    }
-}
-
 /// Write "face where the camera looks" into the physics rotation.
 ///
 /// Calibrated from a live run (see `docs/朝向回正调研.md`): while walking
 /// forward the player's `rot[1]` settles at `cam_yaw + 180°` (walking backwards
 /// it is `cam_yaw`), and the other three floats carry the animation/lean value,
 /// so only `rot[1]` is touched.
-fn write_facing(reason: &str) {
+pub fn turn_if_unlocked() {
+    if realign_disabled() {
+        return;
+    }
     let camera = CAMERA.load(Ordering::Acquire);
     let Some(player) = game::player_ins() else {
         return;
     };
+    // Both real and virtual locks already own player rotation.
+    if unsafe { player.add(pseudo_lock::PLAYER_LOCKED_OFFSET).read() } != 0 {
+        return;
+    }
     let Some(physics) = game::player_physics(player) else {
         return;
     };
@@ -245,14 +201,7 @@ fn write_facing(reason: &str) {
     }
     let target = wrap_pi(camera_yaw + std::f32::consts::PI);
     let yaw_slot = physics as usize + game::PHYSICS_ROTATION_OFFSET + 4;
-    let previous = unsafe { read_f32(yaw_slot) };
     unsafe { (yaw_slot as *mut f32).write_unaligned(target) };
-    log::debug!(
-        "FACING_REALIGN write {:.2}deg (was {:.2}deg) cam_yaw={:.2}deg reason={reason}",
-        target.to_degrees(),
-        previous.to_degrees(),
-        camera_yaw.to_degrees(),
-    );
 }
 
 /// One-shot structural dump used while mapping the ChrCtrl vtable.
@@ -341,45 +290,6 @@ fn anim_log_line() {
 
 unsafe fn read_u32(address: usize) -> u32 {
     unsafe { (address as *const u32).read_unaligned() }
-}
-
-/// Hold mode: force the camera-forward facing on every tick and report how much
-/// the game rewrote the field between our two writes.
-///
-/// `engine` is `was - previous_target`: 0 means nobody else touched the value,
-/// non-zero means the animation/turn system owns the field in the current state
-/// and our write is only a suggestion. The log line is what decides whether a
-/// state can be held at all.
-fn hold_step() {
-    let camera = CAMERA.load(Ordering::Acquire);
-    let Some(player) = game::player_ins() else {
-        return;
-    };
-    let Some(physics) = game::player_physics(player) else {
-        return;
-    };
-    if camera == 0 {
-        return;
-    }
-
-    let camera_yaw = unsafe { read_f32(camera + game::CAMERA_YAW_OFFSET) };
-    let target = wrap_pi(camera_yaw + std::f32::consts::PI);
-    let yaw_slot = physics as usize + game::PHYSICS_ROTATION_OFFSET + 4;
-    let was = unsafe { read_f32(yaw_slot) };
-    let previous_target = f32::from_bits(LAST_WRITTEN.load(Ordering::Acquire));
-    let engine = wrap_pi(was - previous_target).to_degrees();
-    unsafe { (yaw_slot as *mut f32).write_unaligned(target) };
-    LAST_WRITTEN.store(target.to_bits(), Ordering::Release);
-
-    let count = HOLD_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    if count % LOG_EVERY_TICKS == 0 && count > 1 {
-        log::debug!(
-            "FACING_HOLD was={:.2}deg target={:.2}deg engine={engine:+.2}deg cam={:.2}deg",
-            was.to_degrees(),
-            target.to_degrees(),
-            camera_yaw.to_degrees(),
-        );
-    }
 }
 
 /// Wrap an angle difference into `(-PI, PI]`.

@@ -23,7 +23,7 @@ class Launcher {
         "• 提高纸人初始上限。\n" +
         "• 恶业之常时效果可提升更多纸人上限。\n" +
         "• 纸人漂流提供更多临时纸人。\n\n" +
-        "【朝向回正】\n可在「设置 → 视角」中分别开关移动回正、防御回正、冲刺回正和攻击回正。\n\n" +
+        "【锁定视角朝向】\n可在「设置 → 视角选项」中开关锁定视角朝向：开启后始终以镜头水平前方为正面，移动与出招都走游戏原生锁定逻辑，镜头本身不锁定。冲刺回正和防御回正可单独开启，仅在未锁定且无方向输入时生效。\n\n" +
         "多周目推荐：复兴 Mod + 剑术大师 Mod";
 
     const string ChangesEn =
@@ -38,7 +38,7 @@ class Launcher {
         "• The starting Spirit Emblem cap is higher.\n" +
         "• Karma skills now raise the cap by a larger amount.\n" +
         "• The Ceremonial Tanto grants more temporary Spirit Emblems.\n\n" +
-        "Realignment\nUnder Settings → Camera, toggle realignment separately for movement, guarding, sprinting and attacking.\n\n" +
+        "Camera-facing lock\nUnder Settings → Camera Options, toggle Camera-facing lock: the player always faces straight ahead of the camera's horizontal view, and movement and attacks use the game's native locked-on logic. The camera itself is not locked. Sprint and guard can independently turn you toward the camera direction when unlocked with no directional input.\n\n" +
         "Recommended for NG+: Resurrection + Sword Master";
 
     static void ShowChanges(Form owner, bool english) {
